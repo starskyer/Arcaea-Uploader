@@ -8,7 +8,7 @@ version = "0.2.0"
 description = "Desktop resource update assistant for self-hosted Arcaea servers"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = ["Pillow>=10", "paramiko>=3.4,<5"]
+dependencies = ["Pillow>=10", "paramiko>=3.4,<6"]
 authors = [{name = "StarSkyer"}]
 license = "MIT"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md", "arcaea_uploader/_vendor/arcaea_bundler/LICENSE"]
