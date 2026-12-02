@@ -38,6 +38,7 @@ class ServerOperationsPanel:
                 self.edit_buttons.append(button)
             if command == self.choose_source:
                 self.source_button = button
+        app._help_button(toolbar, 'workflow', 'stage03').pack(side='left', padx=(0, 4))
         self.commit_button = ttk.Button(toolbar, text="提交并清理…", command=self.commit, state="disabled")
         self.commit_button.pack(side="right")
         self.execute_button = ttk.Button(toolbar, text="执行 03…", style="Accent.TButton", command=self.execute)
@@ -78,7 +79,7 @@ class ServerOperationsPanel:
         ttk.Button(purchase_toolbar, text="重新分析总表", command=self.refresh_analysis).pack(side="right", padx=4)
         self.purchase_edit_button = ttk.Button(purchase_toolbar, text="编辑所选…", command=self.edit_purchase)
         self.purchase_edit_button.pack(side="right", padx=4)
-        self.purchase_details = tk.StringVar(value="候选由最终 songlist 推导；执行 03 时查询远端，仅补缺少的购买项，已有项保留。")
+        self.purchase_details = tk.StringVar(value="预览是新增候选，不是远端现价；03 仅补缺，已有价格与物品关联保留。")
         ttk.Label(self.purchase_frame, textvariable=self.purchase_details, style="Muted.TLabel",
                   wraplength=app.px(730)).pack(side="bottom", fill="x", padx=8, pady=5)
         purchase_listing = ttk.Frame(self.purchase_frame)
@@ -109,11 +110,13 @@ class ServerOperationsPanel:
         try:
             settings = self.app._collect()
             local = settings["local"]
-            database = Path(local["server_project_root"]) / local["database_relative_path"] / "songs"
+            from .deployment import mode
+            database = (Path(local["server_project_root"]) / local["database_relative_path"] / "songs"
+                        if mode(settings) != 'remote' else None)
             if report.get("mode") == "preprocess":
                 packages = [p for p in report["packages"] if p["status"] == "normalized"]
                 rows = {"songs": [p["songlist"] for p in packages]}
-                actual = {p["id"]: actual_chart_classes(Path(p["output"]), database / p["id"]) for p in packages}
+                actual = {p["id"]: actual_chart_classes(Path(p["output"]), *([database / p["id"]] if database else [])) for p in packages}
             else:
                 rows = report["merged_songlist"]
                 actual = deepcopy(report.get("actual", {}))
@@ -124,7 +127,7 @@ class ServerOperationsPanel:
                     folders = {Path(f["source"]).parent for f in report["files"]
                                if f["area"] == "database" and f["path"].startswith("songs/" + sid + "/")
                                and f["path"].endswith(".aff") and not f["placeholder"]}
-                    actual[sid] = actual_chart_classes(database / sid, *folders)
+                    actual[sid] = actual_chart_classes(*([database / sid] if database else []), *folders)
             batch = report.get("batch_root") or (str(Path(report["preprocessing_report"]).parent)
                                                   if report.get("preprocessing_report") else None)
             task_id = Path(batch).name if batch else "plan-" + fingerprint(
@@ -145,6 +148,7 @@ class ServerOperationsPanel:
     @staticmethod
     def binding(settings):
         return fingerprint([settings["import"]["version"],
+            settings.get('deployment', {'mode': 'both'}),
             {key: settings["local"][key] for key in ("input_root", "assets_root", "server_project_root", "database_relative_path")}])
 
     @property
@@ -186,7 +190,8 @@ class ServerOperationsPanel:
         state = (" · 已归档，只读；修改请创建后续任务。" if self.readonly else
                  " · 后续任务：修改后执行，成功后自动归档。" if self.task.get("followup") else
                  " · 03 完成，待确认提交。" if task_complete(self.task) and self.path and self.path.name == "server-task.json" else
-                 " · 独立任务已完成。" if task_complete(self.task) else " · 双击录入；0 / -1 不计评分；空难度 -1。")
+                 " · 独立任务已完成。" if task_complete(self.task) else
+                 " · 留空保留已有定数，新记录 -1；0 / -1 不计评分；空难度固定 -1。")
         if self.readonly and self.task["archive"].get("modified_after_commit"):
             state += "旧版归档有提交后的编辑痕迹，现有内容保留。"
         self.hint.set(("审核表：" + Path(source).name if source else "尚未选择最终审核总表") +
@@ -224,7 +229,7 @@ class ServerOperationsPanel:
             self.purchase_rows[iid] = f"{song['id']}：人工选择跳过购买项；不影响本曲定数或其他 03 操作，执行前仍会列出确认。"
             self.purchase_row_ids[iid] = [song["id"]]
         self.purchase_details.set("归档只读，可查看或导出；修改购买安排请创建后续任务。" if self.readonly else
-            "双击或编辑所选可修改本批购买安排，不改 songlist。已有购买项保留，执行前确认待跳过项。")
+            "预览是新增候选，不是远端现价；双击编辑新增安排，已有价格与关联保留，跳过不删除已有项。")
 
     def show_purchase_detail(self):
         selected = self.purchase_tree.selection()
@@ -524,7 +529,7 @@ class ServerOperationsPanel:
             missing = missing_constants(self.task)
             details = ["将调用：" + settings["api"]["base_url"],
                        "审核表：" + self.task["source"]["path"],
-                       "请确认本批资源已上传，且使用的正是当前审核 songlist。",
+                       "请确认本批资源已在实际服务端就位，且使用的正是当前审核 songlist。",
                        "购买检查（已有项保留）：" + (", ".join(s["name"] + f" ({s['price']})" for s in specs) or "无")]
             if self.task.get("followup"):
                 details[1:3] = ["后续任务来源：" + self.task["followup"]["source_task_id"],

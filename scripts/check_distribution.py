@@ -27,7 +27,17 @@ def check(path):
             raise ValueError(f"Private/generated content in {path.name}: {name}")
         if name.endswith(".workspaces.json") or Path(name).name in {"server-task.json", "workspace.json", "receipt.json", "publish.json"}:
             raise ValueError(f"Workspace runtime state in {path.name}: {name}")
-        if name.endswith((".cb", ".oldjson", ".aff", ".ogg", ".mp4", ".lnk", ".pem", ".key")):
+        empty_template = ("/" + name.replace("\\", "/")).endswith("/arcaea_uploader/empty.aff")
+        if empty_template:
+            if path.suffix in {".whl", ".zip"}:
+                with zipfile.ZipFile(path) as archive:
+                    data = archive.read(name)
+            else:
+                with tarfile.open(path, "r:gz") as archive:
+                    data = archive.extractfile(name).read()
+            if data != (Path(__file__).resolve().parents[1] / "arcaea_uploader/empty.aff").read_bytes():
+                raise ValueError("Unexpected built-in empty chart in " + path.name)
+        if not empty_template and name.endswith((".cb", ".oldjson", ".aff", ".ogg", ".mp4", ".lnk", ".pem", ".key")):
             raise ValueError(f"Resource or credential file in {path.name}: {name}")
     if not any(name.endswith("arcaea_bundler/LICENSE") for name in names):
         raise ValueError("Missing Bundler license in " + path.name)

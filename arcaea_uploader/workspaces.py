@@ -166,20 +166,26 @@ def list_workspaces(root):
         try:
             report = load_workspace(root, batch)
             row.update(managed=True, report=report)
-            saved = _read(batch / "workspace.json").get("settings", {}) if (batch / "workspace.json").is_file() else {}
+            marker_data = _read(batch / "workspace.json") if (batch / "workspace.json").is_file() else {}
+            saved = marker_data.get("settings", {})
             ssh = saved.get("ssh", {})
-            row["server"] = ((ssh["host"] + ":" + str(ssh.get("port", 22)) + " " + ssh.get("server_project_root", ""))
-                             if ssh.get("host") else saved.get("local", {}).get("server_project_root", "未绑定"))
+            from .deployment import mode, MODES
+            selected_mode = mode(saved)
+            destination = (ssh.get("host", "") + ":" + str(ssh.get("port", 22)) + " " + ssh.get("server_project_root", "")) if selected_mode != "local" else saved.get("local", {}).get("server_project_root", "未绑定")
+            row["server"] = MODES[selected_mode] + " · " + destination
             row["state"] = ("中断 / 可继续" if not report.get("complete") else
                             "需处理 / 可继续" if not report.get("valid") else "预处理完成")
             publication = batch / "publish.json"
             if publication.is_file():
                 publication_data = _read(publication)
                 state = publication_data.get("state")
+                row['can_rebase'] = (state == 'review' and not publication_data.get('build')
+                                     and not publication_data.get('pending_append')
+                                     and not publication_data.get('rebased_to'))
                 row["state"] = {"preparing": "01 中断 / 继续准备", "blocked": "01 待处理 / 可继续",
                     "review": "01 完成 / 待审核", "building": "构建中断 / 继续 02",
-                    "built": "已打包 / 继续 02", "local_verified": "本地完成 / 继续上传",
-                    "remote_verified": "已上传 / 继续 02 交接", "awaiting_stage03": "02 已上传 / 待 03",
+                    "built": "已打包 / 继续 02", "local_verified": "本地核验完成 / 继续 02",
+                    "remote_verified": "远端就位 / 继续 02 交接", "awaiting_stage03": "02 已部署 / 待 03",
                     "committed_cleanup_pending": "已提交 / 待清理"}.get(state, row["state"])
                 if state == "awaiting_stage03" and (batch / "server-task.json").is_file():
                     from .server_tasks import load_task, task_complete
@@ -194,6 +200,11 @@ def list_workspaces(root):
                     row["pending_errors"] = len(pending.get("errors", []))
                 if (batch / "append-transaction.json").exists():
                     row["state"] = "追加提交中断 / 继续恢复"
+                    row['can_rebase'] = False
+                if publication_data.get('rebased_to'):
+                    row.update(state='已迁移 / 保留备份', superseded=True)
+            if marker_data.get('rebase_pending'):
+                row.update(state='基线迁移中断 / 请从原工作区重试', migration_pending=True, can_rebase=False)
         except (ValueError, OSError) as exc:
             row["error"] = str(exc)
             try:
@@ -288,14 +299,16 @@ def cleanup_published_workspace(root, batch, receipt):
 
 def verify_workspace_publication(root, batch, task):
     from .planner import digest
+    from .deployment import receipt_complete
     root, batch = _locations(root, batch)
     load_workspace(root, batch)
     record = _read(batch / "publish.json")
     receipt = _read(batch / "receipt.json") if (batch / "receipt.json").is_file() else {}
     publication, source = task.get("publication") or {}, task.get("source") or {}
     expected = batch / "prepared/active/songs/songlist"
-    if (receipt.get("batch_id") != batch.name or receipt.get("local_verified") is not True
-            or receipt.get("remote_verified") is not True or task.get("id") != batch.name
+    if (receipt.get("batch_id") != batch.name or not receipt_complete(receipt)
+            or receipt.get("deployment_mode", "both") != record.get("binding", {}).get("deployment", {}).get("mode", "both")
+            or task.get("id") != batch.name
             or publication.get("kind") != "verified" or not record.get("build")
             or receipt.get("songlist_sha256") != record["build"].get("songlist_sha256")
             or receipt.get("songlist_sha256") != source.get("sha256")
@@ -379,7 +392,9 @@ def commit_workspace(root, batch, *, expected_revision=None):
                     write_json(archive_task, snapshot_task)
             path = history / (batch.name + ".json")
             record = {"batch_id": batch.name, "completed_at": completed_at, "committed": True,
-                      "local_verified": True, "remote_verified": True, "bundle_version": publication["build"]["version"],
+                      "deployment_mode": receipt.get("deployment_mode", "both"),
+                      "local_verified": True, "local_database_verified": receipt.get("local_database_verified", True),
+                      "remote_verified": receipt.get("remote_verified", False), "bundle_version": publication["build"]["version"],
                       "songlist_sha256": receipt["songlist_sha256"], "server_operations": task["state"],
                       "completion_signature": task["completion_signature"], "options": task["options"],
                       "server_task_file": str(archive_task.relative_to(root)), "cleanup_complete": False}

@@ -18,6 +18,11 @@ def _changes(before, current, path=()):
         yield path
 
 
+def changed_fields(before, current):
+    """Return stable field paths, treating difficulties by ratingClass."""
+    return [list(path) for path in sorted(_changes(before, current), key=repr)]
+
+
 def _restore(target, current, path):
     key, *tail = path
     if isinstance(current, list):

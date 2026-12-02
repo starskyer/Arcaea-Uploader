@@ -17,7 +17,7 @@ from typing import Any
 from .charts import is_empty_aff, hitsound_files
 from .metadata import read_author_metadata, order_song_fields
 from .import_rules import (portable_id, require_version, normalize_import_row, actual_chart_classes,
-                           validate_rating_values)
+                           validate_rating_values, enforce_remote_layout)
 from .backgrounds import BackgroundIndex, complete_inverse, check_references, split_pairs, learn_pairs, merge_pairs, pair_lookup
 from .diagnostics import emit, legacy_diagnostics
 
@@ -302,8 +302,11 @@ def build_plan(config: dict) -> dict:
         plan["errors"].append("No valid song packages found")
     incoming = {row["id"]: {int(p.stem) for p in files if re.fullmatch(r"[0-4]\.aff", p.name)} for row, files in packages}
     actual = {sid: ratings | actual_chart_classes(database / "songs" / sid) for sid, ratings in incoming.items()}
+    plan["actual"] = {sid: sorted(classes) for sid, classes in actual.items()}
     master_merged, conflicts = merge_songlist(master, [row for row, _ in packages], import_version=import_version,
                                             actual_charts=actual, incoming_charts=incoming, diagnostics=plan["diagnostics"])
+    enforce_remote_layout(master_merged, assets, lambda level, code, message:
+                          emit(plan["diagnostics"], level, code, message))
     idx_to_ids: dict[int, list[str]] = {}
     for row in master["songs"]:
         idx_to_ids.setdefault(row["idx"], []).append(row["id"])

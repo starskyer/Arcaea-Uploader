@@ -8,15 +8,16 @@ from tempfile import mkdtemp
 from time import perf_counter, sleep
 
 from .diagnostics import emit, summarize
-from .import_rules import actual_chart_classes, portable_id
+from .import_rules import actual_chart_classes, portable_id, enforce_remote_layout
 from .metadata import order_song_fields
 from .planner import PlanError, build_plan, digest, merge_songlist, read_json
 from .preprocess import preprocess_collection, scan_collection
 from .private_files import clone_candidate, copy_writable, replace_copy
-from .review_merge import retain_review_edits
-from .publishing import (_binding, _check_hashes, _config_for_plan, _database, _download_baseline, _restore_inferred_policy,
+from .review_merge import changed_fields, retain_review_edits
+from .publishing import (_binding, _check_hashes, _check_active_baseline, _config_for_plan, _database, _download_baseline, _restore_inferred_policy,
     _log, _render_previews, _safe_roots, apply_prepared_files, asset_changes, load_preparation, tree_hashes)
 from .settings import effective_settings, normalize_settings, remember_background_pairs
+from .deployment import mode, baseline_database, discover_ids
 from .workspaces import (ensure_plain_tree, load_workspace, remove_plain_tree, snapshot_workspace_settings,
                          sync_workspace_task, timestamp, workspace_lock, write_json)
 
@@ -160,7 +161,7 @@ def _cache(record, report, batch):
             if output.is_file():
                 cache[(action["kind"], action["source_sha256"], action["target"])] = {
                     "kind": action["kind"], "source_sha256": action["source_sha256"], "target": action["target"],
-                    "output": str(output), "sha256": digest(output)}
+                    "output": str(output), "sha256": digest(output), "image_size": action.get("image_size")}
     return cache
 
 
@@ -187,11 +188,17 @@ def _combined_report(previous, incoming, plan, batch, canonical):
     return report
 
 
-def append_update(data, origin, batch, *, on_diagnostic=None):
+def append_update(data, origin, batch, *, on_diagnostic=None, on_host_key=None, transport_factory=None, _database_root=None):
     settings = effective_settings(data, origin)
     _safe_roots(settings)
     local = settings["local"]
     root, batch = Path(local["release_root"]), Path(batch).resolve()
+    if mode(settings) == "remote" and _database_root is None:
+        record = load_preparation(root, batch)
+        ids = list(dict.fromkeys(record.get("ids", []) + discover_ids(settings)))
+        with baseline_database(settings, ids, on_diagnostic=on_diagnostic, on_host_key=on_host_key,
+                               transport_factory=transport_factory) as database:
+            return append_update(data, origin, batch, on_diagnostic=on_diagnostic, _database_root=database)
     restart = False
     with workspace_lock(root, batch):
         load_workspace(root, batch)
@@ -202,13 +209,14 @@ def append_update(data, origin, batch, *, on_diagnostic=None):
         if "prepared_assets" not in record:
             restart = True  # Legacy/incomplete initial 01, no complete review to append to.
         else:
-            return _append_locked(settings, origin, batch, record, data, on_diagnostic)
+            return _append_locked(settings, origin, batch, record, data, on_diagnostic, _database_root)
     if restart:
         from .publishing import prepare_update
-        return prepare_update(data, origin, resume_from=batch, on_diagnostic=on_diagnostic, _rebuild=True)
+        return prepare_update(data, origin, resume_from=batch, on_diagnostic=on_diagnostic, _rebuild=True,
+                              on_host_key=on_host_key, transport_factory=transport_factory, _database_root=_database_root)
 
 
-def _append_locked(settings, origin, batch, record, raw_settings, callback):
+def _append_locked(settings, origin, batch, record, raw_settings, callback, database_root=None):
     started = perf_counter()
     _log(callback, "info", "01 追加：核验已有暂存内容与来源…")
     requested_import = normalize_settings(raw_settings, origin)["import"]
@@ -216,15 +224,15 @@ def _append_locked(settings, origin, batch, record, raw_settings, callback):
     current, previous = _binding(settings), record["binding"]
     if settings["import"]["version"] != previous["import"]["version"]:
         _log(callback, "info", f"本轮导入 version 改为 {settings['import']['version']}；保留已审核的逐曲 version。")
-    if (current["bundle"] != previous["bundle"] or any(current["local"][key] != value
+    if (current.get("deployment") != previous.get("deployment") or current["bundle"] != previous["bundle"] or any(current["local"].get(key) != value
             for key, value in previous["local"].items() if key != "input_root")):
         raise PlanError("追加时须沿用原批次的本地资源路径、占位谱面和应用版本选项。")
     incoming = Path(settings["local"]["input_root"])
     pending = record.get("pending_append")
     if pending and Path(pending["input_root"]) != incoming:
         raise PlanError("上次追加仍有 ERROR，请选择该待追加目录修复后重试，或新建独立批次。")
-    assets, database = Path(settings["local"]["assets_root"]), _database(settings)
-    _check_hashes(assets, record["baseline"], except_paths={"songs/packlist", "songs/unlocks"})
+    assets, database = Path(settings["local"]["assets_root"]), database_root or _database(settings)
+    _check_active_baseline(assets, record["baseline"])
     if _download_baseline(database, record["ids"]) != record["database_baseline"]:
         raise PlanError("本地下载资源基线发生变化，请保留当前审核副本并新建批次。")
     reviewed_assets = tree_hashes(batch / "prepared/active")
@@ -234,13 +242,20 @@ def _append_locked(settings, origin, batch, record, raw_settings, callback):
     previous_report, previous_plan = load_workspace(settings["local"]["release_root"], batch), read_json(batch / "plan.json")
     reviewed = read_json(batch / "prepared/active/songs/songlist")
     merge_songlist(reviewed, [])  # Validate JSON metadata before using it as a baseline.
+    enforce_remote_layout(reviewed, batch / "prepared/active", lambda level, code, message: _log(callback, level, message))
+    previous_document = deepcopy(previous_plan["merged_songlist"])
+    enforce_remote_layout(previous_document, batch / "prepared/active", lambda *_: None)
     reviewed_rows = {row["id"]: row for row in reviewed["songs"]}
-    original_rows = {row["id"]: row for row in previous_plan["merged_songlist"]["songs"]}
+    original_rows = {row["id"]: row for row in previous_document["songs"]}
     if reviewed_rows.keys() != original_rows.keys() or any(
             row["idx"] != original_rows[sid]["idx"] for sid, row in reviewed_rows.items()):
         raise PlanError("审核中不能删除、重命名曲目或修改 idx；追加曲目应放在输入目录交由 01 处理。")
-    if any(row != original_rows[sid] for sid, row in reviewed_rows.items() if sid not in record["ids"]):
-        raise PlanError("审核修改了本批范围外的曲目，请恢复该条目后再追加。")
+    for sid, row in reviewed_rows.items():
+        if sid not in record["ids"]:
+            fields = changed_fields(original_rows[sid], row)
+            if fields:
+                _log(callback, "info", f"追加时保留已有曲目 {sid} 的人工审核修改：" +
+                     "、".join(".".join(map(str, path)) for path in fields) + "。")
     review_hashes = {name: digest(batch / "prepared/active/songs" / name) for name in ("songlist", "packlist", "unlocks")}
     additions = batch / "additions"
     additions.mkdir(exist_ok=True)
@@ -250,7 +265,7 @@ def _append_locked(settings, origin, batch, record, raw_settings, callback):
     write_json(batch / "publish.json", record)
     try:
         result = _prepare_candidate(settings, batch, attempt, record, previous_report, previous_plan, reviewed,
-                                    review_hashes, requested_import, callback, reviewed_assets)
+                                    review_hashes, requested_import, callback, reviewed_assets, database)
         _log(callback, "info", f"01 追加总耗时 {perf_counter() - started:.1f} 秒。")
         return result
     except Exception as error:
@@ -264,9 +279,9 @@ def _append_locked(settings, origin, batch, record, raw_settings, callback):
         raise
 
 
-def _prepare_candidate(settings, batch, attempt, record, old_report, old_plan, reviewed, review_hashes, requested_import, callback, reviewed_assets):
+def _prepare_candidate(settings, batch, attempt, record, old_report, old_plan, reviewed, review_hashes, requested_import, callback, reviewed_assets, database):
     local = settings["local"]
-    assets, database, incoming = Path(local["assets_root"]), _database(settings), Path(local["input_root"])
+    assets, incoming = Path(local["assets_root"]), Path(local["input_root"])
     input_hashes = tree_hashes(incoming)
     stage, downloads = attempt / "prepared/active", attempt / "prepared/database"
     _log(callback, "info", f"追加到批次 {batch.name}；保留此前 {len(record['ids'])} 首曲目与已保存的审核改动。")
@@ -300,8 +315,12 @@ def _prepare_candidate(settings, batch, attempt, record, old_report, old_plan, r
     write_json(attempt / "plan.json", plan)
     if plan["errors"]:
         raise PlanError("追加未完成，原暂存资源保留；请修复后重试：\n" + "\n".join(plan["errors"]))
+    old_rows = {row["id"]: row for row in old_plan["merged_songlist"]["songs"]}
+    protected_ids = list(dict.fromkeys([*record["ids"], *record.get("review_protected_paths", {}),
+        *(row["id"] for row in reviewed["songs"] if row != old_rows[row["id"]])]))
     protected = retain_review_edits(old_plan["merged_songlist"], reviewed, plan["merged_songlist"],
-                                   record.get("review_protected_paths", {}), record["ids"])
+                                   record.get("review_protected_paths", {}), protected_ids)
+    enforce_remote_layout(plan["merged_songlist"], stage, lambda level, code, message: _log(callback, level, message))
     merge_songlist(plan["merged_songlist"], [])
     ids = list(dict.fromkeys(record["ids"] + [song["id"] for song in plan["songs"]]))
     for row in plan["merged_songlist"]["songs"]:
@@ -369,7 +388,7 @@ def _prepare_candidate(settings, batch, attempt, record, old_report, old_plan, r
     updated.pop("pending_append", None)
     _log(callback, "info", "增量资源准备完成；复核来源与审核文档后保存工作区…")
     _check_hashes(incoming, input_hashes)
-    _check_hashes(assets, record["baseline"], except_paths={"songs/packlist", "songs/unlocks"})
+    _check_active_baseline(assets, record["baseline"])
     _check_hashes(batch / "prepared/database", record["prepared_database"])
     _check_hashes(batch / "songs", record["normalized_sha256"])
     if _download_baseline(database, ids) != updated["database_baseline"]:

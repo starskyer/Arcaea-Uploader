@@ -99,6 +99,22 @@ class GuiTests(unittest.TestCase):
         self.assertIs(saved["api"]["use_system_proxy"], False)
         self.assertEqual(saved["api"]["base_url"], "https://example.test/api/v1")
 
+    def test_deployment_selection_keeps_values_and_disables_only_unused_destinations(self):
+        from arcaea_uploader.deployment import MODES
+        local_project = self.app.variables[('local', 'server_project_root')].get()
+        self.app.variables[('ssh', 'host')].set('192.168.1.20')
+        for selected in ('local', 'remote', 'both'):
+            self.app.variables[('deployment', 'mode')].set(selected)
+            self.root.update_idletasks()
+            self.assertEqual(self.app.deployment_display.get(), MODES[selected])
+            for widget, group in self.app.deployment_controls:
+                disabled = selected == ('remote' if group == 'local' else 'local')
+                self.assertEqual(str(widget['state']), 'disabled' if disabled else 'normal')
+            self.assertTrue(self.app.save())
+            self.assertEqual(load_settings(self.config)['deployment']['mode'], selected)
+        self.assertEqual(self.app.variables[('ssh', 'host')].get(), '192.168.1.20')
+        self.assertEqual(self.app.variables[('local', 'server_project_root')].get(), local_project)
+
     def test_blank_import_version_reports_error_before_writing(self):
         self.make_package()
         self.app.import_version_var.set("")
@@ -263,7 +279,7 @@ class GuiTests(unittest.TestCase):
         self.assertTrue(batch.exists())
         self.assertEqual(self.app.prepared_batch, batch)
         self.assertEqual(self.app.server_ops.task["publication"]["kind"], "verified")
-        self.assertIn("02 已上传", self.app.summary.get())
+        self.assertIn("02 已部署", self.app.summary.get())
         self.assertTrue(all(str(button["state"]) == "normal" for button in self.app.stage_buttons))
         from test_server_tasks import FakeAPI
         self.app.variables[("api", "base_url")].set(FakeAPI.base_url)
@@ -565,10 +581,14 @@ class GuiTests(unittest.TestCase):
         before_values = {key: var.get() for key, var in self.app.variables.items()}
         topics = {(section, key) for _, section, fields in FIELDS for key, _, _ in fields}
         topics.update({("workflow", "stages"), ("import", "background_pairs")})
+        topics.update({('workflow', key) for key in ('quick_reference', 'ssh_verification', 'stage03')})
         self.assertEqual(set(self.app.help_buttons), topics)
-        for topic in sorted(topics):
+        for topic in sorted(topics | {('workflow', 'workspace_rebase')}):
             with self.subTest(topic=topic):
-                self.app.help_buttons[topic][-1].invoke()
+                if topic in self.app.help_buttons:
+                    self.app.help_buttons[topic][-1].invoke()
+                else:
+                    self.app.show_help(topic)
                 self.root.update_idletasks()
                 windows = [w for w in self.root.winfo_children() if isinstance(w, tk.Toplevel)]
                 self.assertEqual(windows, [self.app.help_window])
@@ -645,6 +665,60 @@ class GuiTests(unittest.TestCase):
                 release.set()
             self.wait_for_workspace_list()
             self.assertFalse(manager.tree.get_children())
+
+    def test_workspace_rebase_conflict_review_resumes_and_opens_a_new_review(self):
+        from test_publishing import PublishingTests
+        fixture = PublishingTests('test_complete_two_stage_workflow_with_final_review_preview_and_task')
+        fixture.setUp()
+        def cleanup():
+            fixture.doCleanups()
+            fixture.tearDown()
+        self.addCleanup(cleanup)
+        _, batch = fixture.prepare()
+        for folder, revision in ((fixture.assets, 1), (batch / 'prepared/active', 2)):
+            path = folder / 'songs/songlist'
+            document = json.loads(path.read_text(encoding='utf-8'))
+            document['revision'] = revision
+            path.write_text(json.dumps(document), encoding='utf-8')
+        self.app._fill(fixture.settings)
+        with patch.object(self.app, 'open_review'):
+            self.app.resume_workspace(batch)
+        self.app.manage_workspaces()
+        self.wait_for_workspace_list()
+        manager = self.app.workspace_manager
+        manager.tree.selection_set(manager.tree.get_children()[0])
+        manager.select()
+        self.assertEqual(str(manager.rebase_button['state']), 'normal')
+        manager.rebase_button.invoke()
+        self.wait_for_check()
+        dialog = self.app.rebase_dialog
+        self.assertIsNotNone(dialog.session, dialog.hint.get())
+        self.assertEqual(dialog.session['unresolved'], 1)
+        self.assertEqual(str(dialog.finish_button['state']), 'disabled')
+        dialog.filter.set('待解决')
+        dialog.render()
+        row = dialog.tree.get_children()[0]
+        dialog.tree.selection_set(row)
+        dialog.select()
+        self.assertIn('revision', dialog.tree.set(row, 'path'))
+        dialog.workspace_button.invoke()
+        self.assertEqual(dialog.session['unresolved'], 0)
+        dialog.close()
+        manager.rebase_button.invoke()
+        self.wait_for_check()
+        dialog = self.app.rebase_dialog
+        self.assertEqual(dialog.session['unresolved'], 0)
+        self.assertEqual(str(dialog.finish_button['state']), 'normal')
+        with patch.object(self.app, 'open_review') as opened:
+            dialog.finish_button.invoke()
+            self.wait_for_check()
+        self.assertIsNone(self.app.rebase_dialog)
+        self.assertNotEqual(self.app.prepared_batch, batch)
+        self.assertTrue(batch.exists())
+        source = self.app.prepared_batch / 'prepared/active/songs/songlist'
+        self.assertEqual(json.loads(source.read_text(encoding='utf-8'))['revision'], 2)
+        self.assertEqual(json.loads((fixture.assets / 'songs/songlist').read_text(encoding='utf-8'))['revision'], 1)
+        opened.assert_called_once_with(source)
 
     def test_workspace_manual_delete_requires_click_confirmation_and_invalidates_cache(self):
         from test_preprocess import song_metadata

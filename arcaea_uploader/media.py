@@ -22,6 +22,17 @@ class MediaError(ValueError):
 
 
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png"}
+JACKET_SIZE = (768, 768)
+JACKET_THUMBNAIL_SIZE = (384, 384)
+
+
+def jacket_spec(name: str) -> tuple[str, tuple[int, int]]:
+    """Return the 1080-client filename and size for base or difficulty artwork."""
+    match = re.fullmatch(r"(?:1080_)?(base|[0-4])(_256)?\.(?:jpg|jpeg|png)", name.casefold())
+    if not match:
+        raise MediaError(f"Not a jacket filename: {name}")
+    stem = match[1] + (match[2] or "")
+    return "1080_" + stem + ".jpg", JACKET_THUMBNAIL_SIZE if match[2] else JACKET_SIZE
 
 
 def normalize_image(source: Path, target: Path, *, size=None):
@@ -89,22 +100,68 @@ def _run(ffmpeg: str, args: list[str], timeout: int = 120):
 
 
 def normalize_jacket(source: Path, destination: Path, *, replace: bool = False) -> Path:
-    """Normalize a work-copy jacket; resize thumbnails and keep source intact.
-
-Independent full-size jackets retain their names until their client convention
-is finalized. They are not implicitly renamed to an invented 1080_* form.
-"""
+    """Prepare 768/384-pixel 1080-client JPEG artwork without changing input."""
     source, destination = Path(source), Path(destination)
-    if not re.fullmatch(r"(?:base|[0-4])(?:_256)?\.jpg", source.name):
-        raise MediaError(f"Not a jacket filename: {source.name}")
-    name = {"base.jpg": "1080_base.jpg", "base_256.jpg": "1080_base_256.jpg"}.get(source.name, source.name)
+    name, size = jacket_spec(source.name)
     target = destination / name
     if source.resolve() == target.resolve():
         raise MediaError("曲绘源文件与输出文件必须分开。")
     if target.exists() and not replace:
         raise FileExistsError(target)
     destination.mkdir(parents=True, exist_ok=True)
-    return normalize_image(source, target, size=(384, 384) if source.stem.endswith("_256") else None)
+    return normalize_image(source, target, size=size)
+
+
+def normalize_jacket_directory(folder: Path, *, fill_thumbnails: bool = True, on_change=None):
+    """Normalize an explicitly supplied private working directory, never inputs.
+
+    Stage every variant first. Conflicting legacy/prefixed images require review;
+    equivalent aliases are removed only after their normalized output is saved.
+    Replacements break hardlinks rather than modifying shared image bytes.
+    """
+    folder = Path(folder)
+    if not folder.is_dir():
+        return
+    groups = {}
+    for source in sorted(folder.iterdir()):
+        try:
+            name, _ = jacket_spec(source.name)
+        except MediaError:
+            continue
+        if source.is_symlink() or not source.is_file():
+            raise MediaError(f"曲绘不是普通文件：{source}")
+        groups.setdefault(name, []).append(source)
+    with TemporaryDirectory(prefix=".jackets-", dir=folder) as temporary:
+        staged = Path(temporary)
+        for name, sources in groups.items():
+            for number, source in enumerate(sources):
+                prepared = normalize_jacket(source, staged / str(number))
+                target = staged / name
+                if target.exists() and target.read_bytes() != prepared.read_bytes():
+                    raise MediaError(f"同一曲绘存在不同内容，请人工选择：{folder / name}")
+                if not target.exists():
+                    shutil.copyfile(prepared, target)
+        if fill_thumbnails:
+            for name in list(groups):
+                if name.endswith("_256.jpg"):
+                    continue
+                small = name[:-4] + "_256.jpg"
+                if small not in groups:
+                    normalize_image(staged / name, staged / small, size=JACKET_THUMBNAIL_SIZE)
+                    groups[small] = []
+        for name, sources in groups.items():
+            prepared, target = staged / name, folder / name
+            changed = not target.is_file() or target.read_bytes() != prepared.read_bytes()
+            aliases = [source for source in sources if source.name != name]
+            if changed:
+                prepared.replace(target)
+            for source in aliases:
+                # A case-only alias is the same path on Windows.
+                if os.path.normcase(str(source)) != os.path.normcase(str(target)):
+                    source.unlink()
+            if (changed or aliases) and on_change:
+                width, height = jacket_spec(name)[1]
+                on_change(f"曲绘已规范为 {name}（{width}×{height}）：{folder.name}。")
 
 
 def make_thumbnail(source: Path, target: Path):

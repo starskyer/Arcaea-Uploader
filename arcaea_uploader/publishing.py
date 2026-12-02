@@ -14,8 +14,8 @@ from tempfile import mkdtemp, TemporaryDirectory
 from .backgrounds import BackgroundIndex, check_references, normalize_background
 from .bundler import build_configured_bundle, validate_bundle
 from .bundle_versions import read_history, resolve_bundle_versions
-from .import_rules import actual_chart_classes, portable_id, require_version
-from .media import create_preview, normalize_jacket, preview_interval
+from .import_rules import actual_chart_classes, portable_id, require_version, enforce_remote_layout
+from .media import create_preview, normalize_jacket, normalize_jacket_directory, jacket_spec, MediaError, preview_interval
 from .planner import PlanError, build_plan, check_difficulties, digest, read_json, resolve_config
 from .preprocess import preprocess_settings
 from .private_files import copy_writable, replace_copy
@@ -23,6 +23,7 @@ from .server_tasks import (confirm_uploaded, load_task, make_task, read_reviewed
                            task_lock, task_path)
 from .settings import effective_settings, normalize_settings, user_data_dir, remember_background_pairs
 from .ssh_upload import SSHUpload, remote_database
+from .deployment import mode, uses_local, uses_remote, baseline_database, discover_ids
 from .workspaces import (ensure_plain_tree, linked, load_workspace, snapshot_workspace_settings,
                          sync_workspace_task, timestamp, workspace_lock, write_json)
 
@@ -47,9 +48,17 @@ def tree_hashes(root):
 
 
 def _binding(settings):
-    return {"import": settings["import"], "bundle": settings["bundle"],
+    result = {"import": settings["import"], "bundle": settings["bundle"],
             "local": {key: settings["local"][key] for key in (
                 "input_root", "assets_root", "server_project_root", "database_relative_path", "placeholder_aff")}}
+    if mode(settings) != "both":
+        result["deployment"] = {"mode": mode(settings)}
+    if mode(settings) == "remote":
+        result["deployment"].update({key: settings["ssh"][key] for key in ("host", "port", "username")},
+                                    database=remote_database(settings))
+        for key in ("server_project_root", "database_relative_path"):
+            result["local"].pop(key)
+    return result
 
 
 def _restore_inferred_policy(settings, requested, record):
@@ -108,11 +117,21 @@ def _database(settings):
 
 def _safe_roots(settings):
     local = settings["local"]
-    paths = [Path(local[key]).resolve() for key in ("input_root", "assets_root", "server_project_root", "release_root")]
+    for key in ("input_root", "assets_root", "release_root"):
+        if not local[key]:
+            raise PlanError(f"请填写本地 {key}。")
+    paths = [Path(local[key]).resolve() for key in ("input_root", "assets_root", "release_root")]
+    if uses_local(settings):
+        if not local["server_project_root"]:
+            raise PlanError("所选部署方式需要本地 Arcaea-server 项目路径。")
+        database = _database(settings)
+        if not database.is_dir():
+            raise PlanError("本地服务端 database 目录不存在，请选择已有部署。")
+        paths.append(database.resolve())
     for index, first in enumerate(paths):
         for second in paths[index + 1:]:
             if first.is_relative_to(second) or second.is_relative_to(first):
-                raise PlanError("原始曲目、active、服务端项目与发布工作区必须相互独立，不能嵌套。")
+                raise PlanError("原始曲目、active、服务端 database 与发布工作区必须相互独立，不能嵌套。")
 
 
 def load_preparation(root, batch):
@@ -140,11 +159,17 @@ def _download_baseline(database, ids):
     return result
 
 
-def _check_hashes(root, expected, *, except_paths=()):
+def _check_hashes(root, expected, *, except_paths=(), changed_message=None):
     current = tree_hashes(root)
     if {k: v for k, v in current.items() if k not in except_paths} != {
             k: v for k, v in expected.items() if k not in except_paths}:
-        raise PlanError(f"资源发生变化，请重新执行 01（保留审核内容供参照）：{root}")
+        raise PlanError(changed_message or f"资源发生变化，请重新执行 01（保留审核内容供参照）：{root}")
+
+
+def _check_active_baseline(assets, expected):
+    _check_hashes(assets, expected, except_paths={"songs/packlist", "songs/unlocks"}, changed_message=(
+        "原 active 资源发生变化，请保留当前审核副本。尚未打包且无待处理追加的批次，可在“工作区管理…”"
+        "选择“更新基线…”合并双方改动，再审核新工作区并执行 02；原工作区会保留供参照。"))
 
 
 def asset_changes(before, after):
@@ -153,9 +178,11 @@ def asset_changes(before, after):
             for path in sorted(before.keys() | after.keys()) if before.get(path) != after.get(path)]
 
 
-def _config_for_plan(settings, normalized, path):
+def _config_for_plan(settings, normalized, path, database=None):
     config = deepcopy(settings)
     config["local"]["input_root"] = str(normalized)
+    if database is not None:
+        config["local"].update(server_project_root=str(Path(database).parent), database_relative_path=Path(database).name)
     write_json(path, config)
     return resolve_config(path)
 
@@ -165,8 +192,32 @@ def _log(callback, level, message):
         callback({"level": level, "code": "publication." + level, "message": message, "song_id": None})
 
 
+def clean_asset_metadata(root, callback=None):
+    """Remove known Windows shell metadata from a private active working copy."""
+    root = Path(root)
+    ensure_plain_tree(root)
+    for path in sorted(root.rglob("*")):
+        if path.name.casefold() not in {"desktop.ini", "thumbs.db"} or not path.is_file():
+            continue
+        if not path.stat().st_mode & stat.S_IWUSR:
+            path.chmod(path.stat().st_mode | stat.S_IWUSR)
+        path.unlink()
+        _log(callback, "info", "已从工作区移除 Windows 杂项：active/" + path.relative_to(root).as_posix())
+
+
 def apply_prepared_files(plan, staged_assets, staged_database, temporary_root, *, preserve_assets=(), callback=None):
     """Apply a validated plan to a private preparation candidate."""
+    clean_asset_metadata(staged_assets, callback)
+    preserve_assets = set(preserve_assets)
+    for relative in list(preserve_assets):
+        path = Path(relative)
+        try:
+            preserve_assets.add((path.parent / jacket_spec(path.name)[0]).as_posix())
+        except MediaError:
+            pass
+    for song in plan["songs"]:
+        normalize_jacket_directory(staged_assets / "songs" / ("dl_" + song["id"]), fill_thumbnails=False,
+                                   on_change=lambda message: _log(callback, "info", message))
     for entry in plan["files"]:
         source = Path(entry["source"])
         if digest(source) != entry["source_sha256"]:
@@ -189,9 +240,13 @@ def apply_prepared_files(plan, staged_assets, staged_database, temporary_root, *
             continue
         else:
             replace_copy(source, target)
+    for song in plan["songs"]:
+        normalize_jacket_directory(staged_assets / "songs" / ("dl_" + song["id"]),
+                                   on_change=lambda message: _log(callback, "info", message))
 
 
-def prepare_update(data, origin, *, resume_from=None, on_diagnostic=None, _rebuild=False):
+def prepare_update(data, origin, *, resume_from=None, on_diagnostic=None, _rebuild=False,
+                   on_host_key=None, transport_factory=None, _database_root=None):
     """Prepare in isolation; never build, upload or modify the original assets."""
     settings = effective_settings(data, origin)
     requested_import = deepcopy(normalize_settings(data, origin)["import"])
@@ -199,9 +254,15 @@ def prepare_update(data, origin, *, resume_from=None, on_diagnostic=None, _rebui
     local = settings["local"]
     if resume_from and not _rebuild and (Path(resume_from) / "publish.json").is_file():
         from .accumulation import append_update
-        return append_update(data, origin, resume_from, on_diagnostic=on_diagnostic)
+        return append_update(data, origin, resume_from, on_diagnostic=on_diagnostic,
+                             on_host_key=on_host_key, transport_factory=transport_factory)
+    if mode(settings) == "remote" and _database_root is None:
+        with baseline_database(settings, discover_ids(settings), on_diagnostic=on_diagnostic,
+                               on_host_key=on_host_key, transport_factory=transport_factory) as database:
+            return prepare_update(data, origin, resume_from=resume_from, on_diagnostic=on_diagnostic,
+                                  _rebuild=_rebuild, _database_root=database)
     # Validate local baseline before creating a potentially large copy.
-    assets, database = Path(local["assets_root"]), _database(settings)
+    assets, database = Path(local["assets_root"]), _database_root or _database(settings)
     for name in ("songlist", "packlist", "unlocks"):
         read_json(assets / "songs" / name)
     from .charts import is_empty_aff
@@ -211,15 +272,18 @@ def prepare_update(data, origin, *, resume_from=None, on_diagnostic=None, _rebui
     started = perf_counter()
     _log(on_diagnostic, "info", "01：核验原始曲目与完整 active 基线…")
     baseline = tree_hashes(assets)
+    from .rebase import capture_documents
+    baseline_documents = capture_documents(assets, baseline)
     input_hashes = tree_hashes(Path(local["input_root"]))
-    report = preprocess_settings(settings, origin, resume_from=resume_from, on_diagnostic=on_diagnostic)
+    report = preprocess_settings(settings, origin, resume_from=resume_from, on_diagnostic=on_diagnostic,
+                                 existing_songs=database / "songs")
     if report["valid"]:
         remember_background_pairs(settings["import"], report.get("learned_background_pairs", {}))
     batch = Path(report["batch_root"])
     with workspace_lock(local["release_root"], batch):
         ensure_plain_tree(batch)
         snapshot_workspace_settings(batch, settings)
-        plan = build_plan(_config_for_plan(settings, report["normalized_root"], batch / "plan-config.json"))
+        plan = build_plan(_config_for_plan(settings, report["normalized_root"], batch / "plan-config.json", database))
         plan["diagnostics"] = report["diagnostics"] + plan["diagnostics"]
         from .diagnostics import summarize
         summarize(plan)
@@ -260,11 +324,12 @@ def prepare_update(data, origin, *, resume_from=None, on_diagnostic=None, _rebui
             for relative in download_baseline:
                 if relative.startswith(f"songs/{sid}/"):
                     copy_writable(database / relative, staged_database / relative)
-        apply_prepared_files(plan, staged_assets, staged_database, batch)
+        apply_prepared_files(plan, staged_assets, staged_database, batch, callback=on_diagnostic)
         write_json(staged_assets / "songs/songlist", plan["merged_songlist"])
         record = {"owner": "Arcaea-Uploader/publication", "schema_version": 1,
                   "batch_id": batch.name, "created_at": timestamp(), "state": "preparing",
-                  "binding": _binding(settings), "baseline": baseline, "input_sha256": input_hashes,
+                  "binding": _binding(settings), "baseline": baseline, "baseline_documents": baseline_documents,
+                  "input_sha256": input_hashes,
                   "requested_import": requested_import,
                   "normalized_sha256": tree_hashes(batch / "songs"), "database_baseline": download_baseline,
                   "ids": ids, "preview_jobs": plan["preview_jobs"], "preview_signatures": {},
@@ -342,7 +407,7 @@ def _render_previews(batch, record, document, ffmpeg, callback, *, preserve_manu
             _log(callback, "info", f"生成预览 {sid}/{name}：{start}–{end} ms。")
 
 
-def _validate_review(batch, record, document, callback):
+def _validate_review(batch, record, document, callback, *, baseline_document=None):
     if not isinstance(document, dict) or not isinstance(document.get("songs"), list):
         raise PlanError("审核总表必须包含 songs 数组。")
     ids, indices, rows = set(), set(), {}
@@ -360,10 +425,24 @@ def _validate_review(batch, record, document, callback):
     if rows.keys() != {row["id"] for row in draft["songs"]}:
         raise PlanError("审核阶段不能新增、删除或重命名曲目；请通过 01 重新准备。")
     original = {row["id"]: row for row in draft["songs"]}
+    from .review_merge import changed_fields
+    baseline_rows = {row["id"]: row for row in (baseline_document or draft)["songs"]}
+    existing_changes = []
     for sid, row in rows.items():
+        if row["idx"] != original[sid]["idx"]:
+            raise PlanError(f"{sid}: 审核阶段不能修改已有或自动分配的 idx。")
         if sid not in record["ids"]:
-            if row != original[sid]:
-                raise PlanError(f"审核修改了本批范围外的曲目 {sid}，请恢复或另建批次。")
+            # These songs have no staged download directory. Allow metadata
+            # review without applying the full import/resource requirements.
+            # Compare with the active baseline so edits remain visible after
+            # one or more stage-01 appends have adopted the reviewed draft.
+            expected = deepcopy(baseline_rows.get(sid, original[sid]))
+            enforce_remote_layout({"songs": [expected]}, batch / "prepared/active", lambda *_: None)
+            fields = changed_fields(expected, row)
+            if fields:
+                existing_changes.append({"id": sid, "fields": fields})
+                _log(callback, "info", f"保留本批导入范围外曲目 {sid} 的人工审核修改：" +
+                     "、".join(".".join(map(str, path)) for path in fields) + "；随本次 bundle 发布。")
             continue
         if not portable_id(sid):
             raise PlanError(f"{sid}: ID 不符合曲目目录命名规则。")
@@ -375,8 +454,6 @@ def _validate_review(batch, record, document, callback):
             raise PlanError(f"{sid}: version 必须是非空文本且不能含控制字符，当前为 {row.get('version')!r}。") from error
         if row["version"] != original[sid].get("version"):
             _log(callback, "info", f"{sid}: 保留人工审核 version：{original[sid].get('version')!r} → {row['version']!r}。")
-        if row["idx"] != original[sid]["idx"]:
-            raise PlanError(f"{sid}: 审核阶段不能修改自动分配的 idx。")
         difficulties = {d["ratingClass"]: d for d in row.get("difficulties", [])}
         for rating in record["actual"][sid]:
             item = difficulties.get(rating)
@@ -400,8 +477,15 @@ def _validate_review(batch, record, document, callback):
         for name in ("1080_base.jpg", "1080_base_256.jpg", "preview.ogg"):
             if not (jackets / name).is_file():
                 raise PlanError(f"{sid}: 缺少 {name}。")
+        for difficulty in difficulties.values():
+            if difficulty.get("jacketOverride"):
+                for suffix in ("", "_256"):
+                    name = f"1080_{difficulty['ratingClass']}{suffix}.jpg"
+                    if not (jackets / name).is_file():
+                        raise PlanError(f"{sid}: jacketOverride 缺少 {name}。")
         available = BackgroundIndex(batch / "prepared/active").existing_ids
         check_references(row, available, lambda level, code, message: _log(callback, level, message))
+    return existing_changes
 
 
 def _sync_documents(assets, stage, record):
@@ -515,7 +599,8 @@ def _install(entries, roots, batch, callback):
 def publish_update(data, origin, batch, *, on_diagnostic=None, on_host_key=None, transport_factory=SSHUpload):
     settings = effective_settings(data, origin)
     _safe_roots(settings)
-    remote_root = remote_database(settings)  # Blank host fails before building.
+    selected_mode = mode(settings)
+    remote_root = remote_database(settings) if uses_remote(settings) else None
     root, batch = Path(settings["local"]["release_root"]), Path(batch).resolve()
     with _resource_lock(settings), workspace_lock(root, batch):
         from .accumulation import recover_append, report_source_changes
@@ -548,20 +633,37 @@ def publish_update(data, origin, batch, *, on_diagnostic=None, on_host_key=None,
                  "02 保留审核总表逐曲保存的 version，不自动覆盖。")
         snapshot_workspace_settings(batch, settings)
         local = settings["local"]
-        assets, database = Path(local["assets_root"]), _database(settings)
+        assets = Path(local["assets_root"])
+        database = _database(settings) if uses_local(settings) else None
         stage, staged_database = batch / "prepared/active", batch / "prepared/database"
         record["source_changes"] = report_source_changes(record, on_diagnostic)
         _check_hashes(batch / "songs", record["normalized_sha256"])
-        target_binding = {key: settings["ssh"][key] for key in ("host", "port", "username")}
-        target_binding["database"] = remote_root
+        if uses_remote(settings):
+            target_binding = {key: settings["ssh"][key] for key in ("host", "port", "username")}
+            target_binding["database"] = remote_root
+        else:
+            target_binding = {"mode": "local", "database": str(database)}
         if record.get("target") and record["target"] != target_binding:
             raise PlanError("该批次已绑定另一远端目标；请恢复该目标后继续。")
         if not record.get("build"):
-            _check_hashes(assets, record["baseline"], except_paths={"songs/packlist", "songs/unlocks"})
-            if _download_baseline(database, record["ids"]) != record["database_baseline"]:
-                raise PlanError("本地下载资源基线发生变化，请重新准备。")
+            _check_active_baseline(assets, record["baseline"])
+            if database is not None:
+                current_downloads = _download_baseline(database, record["ids"])
+            else:
+                with transport_factory(settings, on_host_key=on_host_key) as transport:
+                    current_downloads = transport.song_hashes(record["ids"], on_log=lambda level, message:
+                                                             _log(on_diagnostic, level, message))
+            if current_downloads != record["database_baseline"]:
+                raise PlanError("部署目标的下载资源基线发生变化，请保留审核副本并更新基线。")
             _check_hashes(staged_database, record["prepared_database"])
             _sync_documents(assets, stage, record)
+            clean_asset_metadata(stage, on_diagnostic)
+            reviewed = read_json(stage / "songs/songlist")
+            if enforce_remote_layout(reviewed, stage, lambda level, code, message: _log(on_diagnostic, level, message)):
+                write_json(stage / "songs/songlist", reviewed)
+            for sid in record["ids"]:
+                normalize_jacket_directory(stage / "songs" / ("dl_" + sid),
+                                           on_change=lambda message: _log(on_diagnostic, "info", message))
             review_assets = tree_hashes(stage)
             changes = asset_changes(record["baseline"], review_assets)
             record["review_changes"] = changes
@@ -572,7 +674,8 @@ def publish_update(data, origin, batch, *, on_diagnostic=None, on_host_key=None,
                 _log(on_diagnostic, "info", f"{labels[change['action']]} active/{change['path']}")
             reviewed_sha = digest(stage / "songs/songlist")
             reviewed = read_json(stage / "songs/songlist")
-            _validate_review(batch, record, reviewed, on_diagnostic)
+            record["review_songlist_changes"] = _validate_review(
+                batch, record, reviewed, on_diagnostic, baseline_document=read_json(assets / "songs/songlist"))
             _render_previews(batch, record, reviewed, local["ffmpeg_path"], on_diagnostic, preserve_manual=True)
             if digest(stage / "songs/songlist") != reviewed_sha:
                 raise PlanError("生成预览期间审核总表发生变化，请重试。")
@@ -637,7 +740,8 @@ def publish_update(data, origin, batch, *, on_diagnostic=None, on_host_key=None,
         # permitting recovery after a partial local install without new versions.
         # Recover only this batch's known local atomic-copy temporary files.
         # Their paths are derived from validated manifest destinations.
-        for entry in build["entries"]:
+        local_entries = [e for e in build["entries"] if e["area"] == "assets" or database is not None]
+        for entry in local_entries:
             target = _target(assets if entry["area"] == "assets" else database, entry["path"])
             temporary = target.with_name("." + target.name + "." + batch.name + ".part")
             if os.path.lexists(temporary):
@@ -648,17 +752,19 @@ def publish_update(data, origin, batch, *, on_diagnostic=None, on_host_key=None,
         for relative in current.keys() | build["final_assets"].keys():
             if current.get(relative) not in {record["baseline"].get(relative), build["final_assets"].get(relative)}:
                 raise PlanError("本地 active 与本次构建不一致，请核对后重试。")
-        _install(build["entries"], {"assets": assets, "database": database}, batch, on_diagnostic)
+        _install(local_entries, {"assets": assets, "database": database}, batch, on_diagnostic)
         _check_hashes(assets, build["final_assets"])
         record.update(state="local_verified", local_verified_at=timestamp())
         write_json(batch / "publish.json", record)
-        _log(on_diagnostic, "info", "本地完整核验通过，开始通过 SSH 上传。")
-        entries = [entry for entry in build["entries"] if entry["area"] == "database"]
-        with transport_factory(settings, on_host_key=on_host_key) as transport:
-            transport.publish(batch.name, entries, on_log=lambda level, message: _log(on_diagnostic, level, message))
-        record.update(state="remote_verified", remote_verified_at=timestamp())
-        write_json(batch / "publish.json", record)
-        receipt = {"batch_id": batch.name, "local_verified": True, "remote_verified": True,
+        if uses_remote(settings):
+            _log(on_diagnostic, "info", "本地工作结果核验通过，开始通过 SSH 部署远端。")
+            entries = [entry for entry in build["entries"] if entry["area"] == "database"]
+            with transport_factory(settings, on_host_key=on_host_key) as transport:
+                transport.publish(batch.name, entries, on_log=lambda level, message: _log(on_diagnostic, level, message))
+            record.update(state="remote_verified", remote_verified_at=timestamp())
+            write_json(batch / "publish.json", record)
+        receipt = {"batch_id": batch.name, "deployment_mode": selected_mode, "local_verified": True,
+                   "local_database_verified": database is not None, "remote_verified": uses_remote(settings),
                    "songlist_sha256": build["songlist_sha256"]}
         path, task = sync_workspace_task(root, batch, read_json(stage / "songs/songlist"), record["actual"])
         confirm_uploaded(task, receipt)
@@ -667,6 +773,6 @@ def publish_update(data, origin, batch, *, on_diagnostic=None, on_host_key=None,
         write_json(batch / "receipt.json", receipt)
         record["state"] = "awaiting_stage03"
         write_json(batch / "publish.json", record)
-    _log(on_diagnostic, "info", "02 上传核验完成，工作区完整保留；请完成 03 后确认提交。")
+    _log(on_diagnostic, "info", "02 部署核验完成，工作区完整保留；请完成 03 后确认提交。")
     return {"mode": "published", "batch_root": str(batch), "batch_id": batch.name, "version": build["version"],
             "server_task_file": str(path), "receipt": receipt}

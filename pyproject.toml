@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "arcaea-uploader"
-version = "0.2.0"
+version = "0.3.0"
 description = "Desktop resource update assistant for self-hosted Arcaea servers"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -39,6 +39,7 @@ arcaea-uploader-gui = "arcaea_uploader.gui:launch"
 include = ["arcaea_uploader*"]
 
 [tool.setuptools.package-data]
+"arcaea_uploader" = ["empty.aff"]
 "arcaea_uploader._vendor.arcaea_bundler" = ["LICENSE", "UPSTREAM.json"]
 "arcaea_uploader._legacy" = ["ORIGIN.json"]
 

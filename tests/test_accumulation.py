@@ -44,6 +44,38 @@ class AccumulationTests(unittest.TestCase):
         self.settings["local"]["input_root"] = str(root)
         return prepare_update(self.settings, self.root, resume_from=self.batch)
 
+    def test_outside_song_review_survives_repeated_appends_and_later_import(self):
+        self.fixture.add_existing_song()
+        self.plan, self.batch = self.fixture.prepare()
+        review = Path(self.plan["review_songlist"])
+        document = read_json(review)
+        old = next(row for row in document["songs"] if row["id"] == "old")
+        old["title_localized"]["en"] = "Reviewed old title"
+        old["version"] = "reviewed-version"
+        old["difficulties"][0]["chartDesigner"] = "Reviewed designer"
+        del old["artist"]
+        review.write_text(json.dumps(document), encoding="utf-8")
+        incoming = self.root / "incoming-two"
+        self.package(incoming)
+        for _ in range(2):
+            self.append(incoming)
+            self.assertEqual(next(row for row in read_json(review)["songs"] if row["id"] == "old"), old)
+        self.assertEqual(read_json(self.batch / "publish.json")["ids"], ["validid", "second"])
+        # Explicitly importing this song later must not resurrect deleted fields
+        # or replace earlier review decisions with its source metadata.
+        incoming = self.root / "incoming-old"
+        self.package(incoming, "old")
+        self.append(incoming)
+        reviewed = next(row for row in read_json(review)["songs"] if row["id"] == "old")
+        self.assertEqual(reviewed["title_localized"], old["title_localized"])
+        self.assertEqual(reviewed["version"], "reviewed-version")
+        self.assertEqual(reviewed["idx"], 20)
+        self.assertNotIn("artist", reviewed)
+        self.assertEqual(next(d for d in reviewed["difficulties"] if d["ratingClass"] == 2)["chartDesigner"],
+                         "Reviewed designer")
+        self.assertEqual(read_json(self.batch / "publish.json")["ids"], ["validid", "second", "old"])
+        self.fixture.publish(self.batch)
+
     def test_multiple_directories_accumulate_and_publish_once_preserving_review(self):
         review = Path(self.plan["review_songlist"])
         document = read_json(review)
@@ -96,7 +128,7 @@ class AccumulationTests(unittest.TestCase):
         custom.parent.mkdir(parents=True)
         custom.write_bytes(b"hand edited resource")
         image = stage / "songs/dl_validid/1080_base.jpg"
-        Image.new("RGB", (512, 512), "yellow").save(image)
+        Image.new("RGB", (768, 768), "yellow").save(image)
         image_hash = digest(image)
         preview = stage / "songs/dl_validid/preview.ogg"
         preview.write_bytes(b"manual preview")

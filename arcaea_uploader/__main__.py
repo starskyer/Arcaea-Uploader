@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 
 from . import __version__
-from .planner import PlanError, build_plan, resolve_config
+from .planner import PlanError
 
 
 def main(argv=None):
@@ -46,7 +46,9 @@ def main(argv=None):
                          f"本地配对存在冲突，保留原记录：{conflicts}。")
                 summarize(plan)
         else:
-            plan = build_plan(resolve_config(args.config))
+            from .deployment import inspect_settings
+            from .settings import load_settings
+            plan = inspect_settings(load_settings(args.config), args.config.resolve().parent)
     except (ValueError, OSError) as exc:
         print(f"Configuration/plan error: {exc}", file=sys.stderr)
         return 2

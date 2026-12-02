@@ -1,21 +1,21 @@
-完成首轮实际使用与反馈的桌面预览版，接通 **01 准备审核 → 保存总表 → 02 打包上传 → 03 操作与确认提交**。
+本版完善 **01 准备与审核 → 02 打包与部署 → 03 服务端操作与提交**，重点改善不同部署场景、长期审核工作区与低带宽上传体验。
 
 ## 本版主要变化
 
-- 同一工作区可反复追加曲目或难度，保留人工审核；工作区 active 支持自由修改资源，02 记录差异并备份、同步本地改动。
-- 图片整理为真实 JPEG，缺少曲绘缩略图时自动补齐；非标准背景缩放为 1920×1440，明确提供的背景组合可自动记忆。
-- 01 后即可预览、编辑和导出购买项安排；无法推断的项经确认后跳过，其余操作继续。
-- 允许修正逐曲 version；定数可显式填写 `0.0` / `-1` 表示 Unrank，留空保留已有值。界面/API 使用真实定数，数据库使用十倍整数。
-- API 可独立选择直连或系统代理；改进长时间刷新、连接错误提示和断点恢复，写请求不会自动重放。
-- 03 验收后确认提交才清理工作区；完成归档只读，之后调整定数或购买安排需创建独立后续任务。
-- 修复小屏幕下购买项预览被上方操作区挤到不可见的问题。
+- **三种部署方式**：仅本机、仅远端 SSH、本地加远端。远端可以是局域网主机或 VPS；仅本机无需配置 SSH，仅远端无需维护本地 server/database 备份。
+- **工作区更新基线**：审核期间原 active 又有变化时，可从“工作区管理 → 更新基线…”合并两边的修改。按歌曲、难度和字段处理冲突，删除也参与比较；完成后创建新工作区，原批次保留。
+- **上传核验提速**：优先在服务器计算 SHA-256，只传回摘要；保留冲突检查、临时文件核验和断点继续。纯 SFTP 环境保留兼容回读方式，并明确提示带宽消耗。
+- **更清楚的日志与帮助**：显示当前阶段、传输进度、速度、耗时和预计剩余时间；新增“使用指引…”和对应说明，README 增加日常操作速查。
+- **允许顺带审核旧曲**：可在工作区总 songlist 修正本批之外已上线曲目的元数据，02 记录字段差异并随 bundle 发布；追加 01 和更新基线继续保留人工值及删除字段。ID / idx 仍受保护，03 定数、购买项仍只处理本批导入曲目。
+- **资源整理修复**：按实际 `dl_<id>` 目录修正 `remote_dl=true`；统一主曲绘及独立难度曲绘的 `1080_` 命名和 JPEG 尺寸，补齐缺少的缩略图；清理工作区中的 `desktop.ini`、`Thumbs.db`。
+- **高 DPI 启动修复**：解决步骤卡片反复调整宽度导致窗口抖动、恢复提示无法显示及界面无法操作的问题。
 
-## 下载与使用
+## 下载与升级
 
-Windows 用户下载 `Arcaea-Uploader-0.2.0-Windows-x64.zip`，完整解压后运行 `Arcaea-Uploader.exe`，无需安装 Python。请保留 `_internal` 目录；FFmpeg 仍需另行安装或在配置页指定。
+Windows 用户下载 **`Arcaea-Uploader-0.3.0-Windows-x64.zip`**，完整解压后运行 `Arcaea-Uploader.exe`，无需安装 Python。请保留 `_internal` 目录；FFmpeg 仍需另行安装或在配置页指定。
 
-`config.example.json` 包含背景配对示例。便携版默认将本机配置保存在 `%LOCALAPPDATA%\Arcaea-Uploader\config.json`；源码用户可继续使用既有配置及工作区。本版不包含游戏资源、数据库或连接凭据。
+升级时先保存审核文件并关闭旧程序，再使用新版本。既有配置和工作区可继续使用；便携版默认配置位于 `%LOCALAPPDATA%\Arcaea-Uploader\config.json`。本版不包含游戏资源、数据库、SSH 凭据或个人配置。
 
-packlist / unlocks 仍需人工更新，02 使用 SSH 私钥上传；API 代理开关不影响 SSH 连接。若旧服务端把数据库零定数回显为 `-1`，需按 [03 操作说明](https://github.com/starskyer/Arcaea-Uploader/blob/v0.2.0/docs/server-operations.md) 修复零值序列化后重试。
+packlist / unlocks 仍需人工更新；远端部署使用 SSH 私钥，API 的系统代理开关不影响 SSH。部署方式与目录职责见 [部署说明](https://github.com/starskyer/Arcaea-Uploader/blob/v0.3.0/docs/deployment.md)，完整流程见 [更新流程](https://github.com/starskyer/Arcaea-Uploader/blob/v0.3.0/docs/update-workflow.md)。
 
-Python 用户可下载 wheel 或源码分发包。完整变更见 [CHANGELOG](https://github.com/starskyer/Arcaea-Uploader/blob/v0.2.0/CHANGELOG.md)，文件校验和见 `SHA256SUMS.txt`。便携版尚未进行代码签名；第三方许可证和 Paramiko 对应源码随包提供。
+Python 用户可下载 wheel 或源码分发包。完整变化见 [CHANGELOG](https://github.com/starskyer/Arcaea-Uploader/blob/v0.3.0/CHANGELOG.md)，校验和见 `SHA256SUMS.txt`。本版仍为预览版，Windows 程序尚未进行代码签名；第三方许可证和 Paramiko 对应源码随包提供。

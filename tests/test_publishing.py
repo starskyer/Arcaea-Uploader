@@ -1,3 +1,4 @@
+from copy import deepcopy
 import json
 import os
 from pathlib import Path
@@ -98,6 +99,98 @@ class PublishingTests(unittest.TestCase):
 
     def publish(self, batch):
         return publish_update(self.settings, self.root, batch, transport_factory=MemoryUpload)
+
+    def add_existing_song(self):
+        row = {"id": "old", "idx": 20, "version": "old-version",
+               "title_localized": {"en": "Old title"}, "artist": "Old artist",
+               "difficulties": [{"ratingClass": 2, "rating": 9, "chartDesigner": "Old designer"}]}
+        (self.assets / "songs/songlist").write_text(json.dumps({"songs": [row]}), encoding="utf-8")
+        return row
+
+    def test_review_existing_song_metadata_publishes_without_expanding_stage03(self):
+        self.add_existing_song()
+        plan, batch = self.prepare()
+        review = Path(plan["review_songlist"])
+        document = read_json(review)
+        old = next(row for row in document["songs"] if row["id"] == "old")
+        old["title_localized"]["en"] = "Reviewed old title"
+        old["version"] = "corrected-old-version"
+        old["difficulties"][0]["chartDesigner"] = "Reviewed designer"
+        del old["artist"]
+        review.write_text(json.dumps(document), encoding="utf-8")
+        self.assertFalse((batch / "prepared/database/songs/old").exists())
+        for _ in range(2):
+            appended = prepare_update(self.settings, self.root, resume_from=batch)
+            self.assertTrue(appended["valid"], appended["errors"])
+        logs = []
+        result = publish_update(self.settings, self.root, batch, transport_factory=MemoryUpload,
+                                on_diagnostic=logs.append)
+        published = read_json(self.assets / "songs/songlist")
+        self.assertEqual(next(row for row in published["songs"] if row["id"] == "old"), old)
+        record = read_json(batch / "publish.json")
+        self.assertEqual(record["ids"], ["validid"])
+        changes = record["review_songlist_changes"]
+        self.assertEqual([entry["id"] for entry in changes], ["old"])
+        self.assertEqual({tuple(path) for path in changes[0]["fields"]}, {
+            ("title_localized", "en"), ("version",), ("artist",),
+            ("difficulties", 2, "chartDesigner")})
+        self.assertTrue(any(entry["level"] == "info" and "old" in entry["message"]
+                            and "人工审核修改" in entry["message"] for entry in logs))
+        task = load_task(result["server_task_file"])
+        self.assertEqual([song["id"] for song in task["songs"]], ["validid"])
+        self.assertNotIn("old", task["constants"])
+        self.assertFalse((self.database / "songs/old").exists())
+
+    def test_review_existing_song_still_rejects_id_idx_and_invalid_difficulties(self):
+        self.add_existing_song()
+        plan, batch = self.prepare()
+        review = Path(plan["review_songlist"])
+        original = read_json(review)
+        before = tree_hashes(self.assets)
+        for kind in ("rename", "delete", "add", "idx", "duplicate_idx", "difficulty"):
+            with self.subTest(kind=kind):
+                document = deepcopy(original)
+                old = next(row for row in document["songs"] if row["id"] == "old")
+                if kind == "rename":
+                    old["id"] = "renamed"
+                elif kind == "delete":
+                    document["songs"].remove(old)
+                elif kind == "add":
+                    document["songs"].append(dict(old, id="extra", idx=99))
+                elif kind == "idx":
+                    old["idx"] = 99
+                elif kind == "duplicate_idx":
+                    old["idx"] = next(row["idx"] for row in document["songs"] if row["id"] == "validid")
+                else:
+                    old["difficulties"].append({"ratingClass": 2, "rating": 10})
+                review.write_text(json.dumps(document), encoding="utf-8")
+                with patch("arcaea_uploader.publishing.build_configured_bundle",
+                           side_effect=AssertionError("invalid review must not build")):
+                    with self.assertRaises(PlanError):
+                        self.publish(batch)
+                self.assertEqual(tree_hashes(self.assets), before)
+                self.assertEqual(MemoryUpload.connections, 0)
+
+    def test_windows_metadata_is_removed_in_private_copies_and_not_republished(self):
+        (self.assets / "desktop.ini").write_bytes(b"Windows folder metadata")
+        (self.assets / "songs/Thumbs.db").write_bytes(b"Windows thumbnails")
+        (self.assets / "custom.ini").write_bytes(b"intentional resource")
+        original = tree_hashes(self.assets)
+        plan, batch = self.prepare()
+        stage = batch / "prepared/active"
+        self.assertEqual(tree_hashes(self.assets), original)
+        self.assertFalse((stage / "desktop.ini").exists())
+        self.assertFalse((stage / "songs/Thumbs.db").exists())
+        self.assertEqual((stage / "custom.ini").read_bytes(), b"intentional resource")
+        (stage / "songs/dl_validid/Desktop.INI").write_bytes(b"new metadata during review")
+        result = self.publish(batch)
+        self.assertFalse((self.assets / "desktop.ini").exists())
+        self.assertFalse((self.assets / "songs/Thumbs.db").exists())
+        self.assertFalse((self.assets / "songs/dl_validid/Desktop.INI").exists())
+        self.assertEqual((self.assets / "custom.ini").read_bytes(), b"intentional resource")
+        metadata = read_json(batch / "bundle" / (result["version"] + ".json"))
+        self.assertFalse(any(Path(name).name.casefold() in {"desktop.ini", "thumbs.db"}
+                             for name in metadata["pathToHash"]))
 
     def test_complete_two_stage_workflow_with_final_review_preview_and_task(self):
         original_assets, original_database = tree_hashes(self.assets), tree_hashes(self.database)
@@ -331,12 +424,11 @@ class PublishingTests(unittest.TestCase):
         self.assertEqual((digest(batch / "publish.json"), digest(batch / "workspace.json")), before)
         self.assertEqual(MemoryUpload.connections, 0)
 
-    def test_invalid_review_versions_and_remote_dl_still_fail_before_build(self):
+    def test_invalid_review_versions_still_fail_before_build(self):
         plan, batch = self.prepare()
         path = Path(plan["review_songlist"])
         original, reviewed = tree_hashes(self.assets), read_json(path)
         cases = [("version", value) for value in (None, "", "  ", 3.2, "3.2\n", "3.2\x00")]
-        cases.append(("remote_dl", False))
         with patch("arcaea_uploader.publishing.build_configured_bundle") as build:
             for field, value in cases:
                 with self.subTest(field=field, value=value):
@@ -351,6 +443,77 @@ class PublishingTests(unittest.TestCase):
             build.assert_not_called()
         self.assertEqual(tree_hashes(self.assets), original)
         self.assertEqual(MemoryUpload.connections, 0)
+
+    def test_remote_layout_is_repaired_for_old_songs_and_reviewed_imports(self):
+        master_path = self.assets / "songs/songlist"
+        old = {"id": "old", "idx": 20, "version": "old-version", "remote_dl": False,
+               "difficulties": [{"ratingClass": 2, "rating": 9}]}
+        builtin = {"id": "builtin", "idx": 21, "remote_dl": False, "difficulties": []}
+        master_path.write_text(json.dumps({"songs": [old, builtin]}), encoding="utf-8")
+        (self.assets / "songs/dl_old").mkdir()
+        original = tree_hashes(self.assets)
+        plan, batch = self.prepare()
+        rows = {r["id"]: r for r in read_json(Path(plan["review_songlist"]))["songs"]}
+        self.assertTrue(rows["old"]["remote_dl"])
+        self.assertEqual(rows["old"]["version"], "old-version")
+        self.assertFalse(rows["builtin"]["remote_dl"])
+        self.assertEqual(tree_hashes(self.assets), original)
+        # Also continue a workspace created before global remote-layout repair.
+        draft = read_json(batch / "plan.json")
+        next(r for r in draft["merged_songlist"]["songs"] if r["id"] == "old")["remote_dl"] = False
+        (batch / "plan.json").write_text(json.dumps(draft), encoding="utf-8")
+        rows["old"]["remote_dl"] = False
+        rows["validid"]["remote_dl"] = False
+        Path(plan["review_songlist"]).write_text(json.dumps({"songs": list(rows.values())}), encoding="utf-8")
+        self.publish(batch)
+        final = {r["id"]: r for r in read_json(master_path)["songs"]}
+        self.assertTrue(final["old"]["remote_dl"])
+        self.assertTrue(final["validid"]["remote_dl"])
+        self.assertFalse(final["builtin"]["remote_dl"])
+
+    def test_difficulty_artwork_and_manual_review_art_are_normalized(self):
+        Image.new("RGB", (140, 140), "red").save(self.package / "3.jpg")
+        before = tree_hashes(self.package)
+        plan, batch = self.prepare()
+        folder = batch / "prepared/active/songs/dl_validid"
+        for stem in ("base", "3"):
+            for suffix, size in (("", (768, 768)), ("_256", (384, 384))):
+                with Image.open(folder / ("1080_" + stem + suffix + ".jpg")) as im:
+                    self.assertEqual(im.size, size)
+        self.assertFalse((folder / "3.jpg").exists())
+        Image.new("RGB", (500, 350), "yellow").save(folder / "1080_3.jpg")
+        self.publish(batch)
+        with Image.open(self.assets / "songs/dl_validid/1080_3.jpg") as im:
+            self.assertEqual(im.size, (768, 768))
+            self.assertGreater(im.getpixel((10, 10))[0], 200)
+        self.assertEqual(tree_hashes(self.package), before)
+
+    def test_declared_jacket_override_requires_real_art_before_build(self):
+        plan, batch = self.prepare()
+        document = read_json(Path(plan["review_songlist"]))
+        next(d for d in document["songs"][0]["difficulties"] if d["ratingClass"] == 2)["jacketOverride"] = True
+        Path(plan["review_songlist"]).write_text(json.dumps(document), encoding="utf-8")
+        with patch("arcaea_uploader.publishing.build_configured_bundle") as build:
+            with self.assertRaisesRegex(PlanError, "jacketOverride.*1080_2"):
+                self.publish(batch)
+            build.assert_not_called()
+
+    def test_existing_png_under_legacy_jpg_name_matches_same_import_after_normalization(self):
+        self.row.update(idx=4, version="old", remote_dl=False)
+        (self.assets / "songs/songlist").write_text(json.dumps({"songs": [self.row]}), encoding="utf-8")
+        jacket_folder = self.assets / "songs/dl_validid"
+        jacket_folder.mkdir()
+        Image.new("RGB", (512, 512), "red").save(jacket_folder / "1080_base.jpg")
+        Image.new("RGBA", (256, 256), (0, 80, 240, 180)).save(jacket_folder / "base_256.jpg", format="PNG")
+        for name, target in (("1080_base.jpg", "base.jpg"), ("base_256.jpg", "base_256.jpg")):
+            shutil.copyfile(jacket_folder / name, self.package / target)
+        before = tree_hashes(self.assets)
+        plan, batch = self.prepare()
+        normalized = batch / "prepared/active/songs/dl_validid"
+        self.assertFalse((normalized / "base_256.jpg").exists())
+        with Image.open(normalized / "1080_base_256.jpg") as im:
+            self.assertEqual((im.format, im.size), ("JPEG", (384, 384)))
+        self.assertEqual(tree_hashes(self.assets), before)
 
     def test_invalid_review_and_blank_host_fail_before_live_changes(self):
         plan, batch = self.prepare()

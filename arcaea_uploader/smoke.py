@@ -53,6 +53,10 @@ def run_smoke_test(output: Path) -> int:
             raise ValueError("Application transition preview failed")
         report["checks"]["application_transition"] = True
         report["checks"]["bundler_adapter"] = callable(build_configured_bundle)
+        from .charts import is_empty_aff
+        if not is_empty_aff(files("arcaea_uploader").joinpath("empty.aff").read_bytes()):
+            raise ValueError("Built-in empty chart is missing or invalid")
+        report["checks"]["empty_chart"] = True
         with TemporaryDirectory(prefix="arcaea-smoke-") as temporary:
             config_path = Path(temporary) / "config.json"
             settings = default_settings()

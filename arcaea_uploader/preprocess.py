@@ -18,7 +18,7 @@ import stat
 from tempfile import mkdtemp
 
 from .charts import is_empty_aff, hitsound_files
-from .media import IMAGE_SUFFIXES, transcode_audio, make_thumbnail, normalize_image
+from .media import IMAGE_SUFFIXES, MediaError, jacket_spec, transcode_audio, make_thumbnail, normalize_image
 from .backgrounds import (BackgroundIndex, complete_inverse, check_references, split_pairs, learn_pairs,
                           merge_pairs, pair_lookup, declared_pairs, new_pairs, normalize_background)
 from .diagnostics import emit, summarize
@@ -209,9 +209,9 @@ def scan_collection(input_root: Path, *, master: dict | None = None, import_vers
                     else:
                         unknown_audio.append(path)
                 elif path.suffix.casefold() in IMAGE_SUFFIXES:
-                    stem = path.stem.casefold()
-                    target = {"1080_base": "base", "1080_base_256": "base_256"}.get(stem, stem) + ".jpg"
-                    if not re.fullmatch(r"(?:base|[0-4])(?:_256)?\.jpg", target):
+                    try:
+                        target = jacket_spec(path.name)[0].removeprefix("1080_")
+                    except MediaError:
                         target = path.stem + ".jpg"
                         record["provided_backgrounds"].append(path.stem.casefold())
                         route = backgrounds.route(path, log)
@@ -221,6 +221,7 @@ def scan_collection(input_root: Path, *, master: dict | None = None, import_vers
                         actions[target]["background_target"] = route
                         continue
                     add(path, target, "image")
+                    actions[target]["image_size"] = list(jacket_spec(target)[1])
                 elif name == "video_1080.mp4":
                     add(path, name)
                 else:
@@ -481,6 +482,7 @@ def _materialize_batch(report, batch, previous, context_hash, ffmpeg_path, on_di
                     raise PlanError("无效的工作副本文件名。")
                 cached = cached_files.get((action["kind"], action["source_sha256"], action["target"]))
                 if (cached and Path(cached["output"]).is_file() and not _linked(Path(cached["output"]))
+                        and cached.get("image_size") == action.get("image_size")
                         and digest(Path(cached["output"])) == cached["sha256"]):
                     shutil.copyfile(cached["output"], target)
                     entry = emit(record["diagnostics"], "info", "file.reused",
@@ -492,7 +494,7 @@ def _materialize_batch(report, batch, previous, context_hash, ffmpeg_path, on_di
                 elif action["kind"] == "transcode":
                     transcode_audio(source, target, ffmpeg_path=ffmpeg_path)
                 elif action["kind"] == "image":
-                    normalize_image(source, target)
+                    normalize_image(source, target, size=tuple(action["image_size"]))
                 elif action["kind"] == "background":
                     normalize_background(source, target)
                 else:
@@ -531,7 +533,7 @@ def _materialize_batch(report, batch, previous, context_hash, ffmpeg_path, on_di
 
 
 def preprocess_settings(data: dict, origin: Path, *, scan_only: bool = False, on_diagnostic=None,
-                        resume_from: Path | None = None) -> dict:
+                        resume_from: Path | None = None, existing_songs=None) -> dict:
     from .settings import effective_settings, remember_background_pairs
     config = effective_settings(data, origin)
     local = config["local"]
@@ -540,7 +542,9 @@ def preprocess_settings(data: dict, origin: Path, *, scan_only: bool = False, on
     master_path = Path(local["assets_root"]) / "songs" / "songlist" if local["assets_root"] else None
     master = read_json(master_path) if master_path and master_path.is_file() else None
     options = {"master": master, "import_version": config["import"]["version"], "assets_root": local["assets_root"] or None,
-               "existing_songs": (Path(local["server_project_root"]) / local["database_relative_path"] / "songs") if local["server_project_root"] else None,
+               "existing_songs": existing_songs if existing_songs is not None else (
+                   Path(local["server_project_root"]) / local["database_relative_path"] / "songs"
+                   if local["server_project_root"] and config["deployment"]["mode"] != "remote" else None),
                "background_pairs": config["import"]["background_pairs"],
                "background_pair_conflicts": config["import"]["background_pair_conflicts"],
                "initialize_background_pairs": not config["import"]["background_pairs_initialized"], "on_diagnostic": on_diagnostic}

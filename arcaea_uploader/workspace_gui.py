@@ -34,7 +34,7 @@ class WorkspaceManager:
         body.pack(fill="both", expand=True)
         body.columnconfigure(0, weight=1)
         body.rowconfigure(2, weight=1)
-        hint = ttk.Label(body, text="01 可累积准备，02 上传后仍保留；03 完成并确认提交后才清理。",
+        hint = ttk.Label(body, text="01 可追加，02 上传后保留；原 active 另有改动时，选未打包批次“更新基线…”。",
                          wraplength=app.px(700))
         hint.grid(row=0, column=0, sticky="ew", pady=(0, app.px(6)))
         self.location = tk.StringVar()
@@ -51,7 +51,7 @@ class WorkspaceManager:
         self.tree.configure(yscrollcommand=scrollbar.set)
         scrollbar.pack(side="right", fill="y")
         self.tree.pack(fill="both", expand=True)
-        self.detail = tk.StringVar(value="选择批次可查看报告、继续处理或手动删除。")
+        self.detail = tk.StringVar(value="选择批次恢复进度；“更新基线…”会合并到新审核工作区，保留原批次。")
         detail_label = ttk.Label(body, textvariable=self.detail, style="Muted.TLabel", wraplength=app.px(700))
         detail_label.grid(row=3, column=0, sticky="ew", pady=app.px(8))
         def resized(event):
@@ -64,8 +64,9 @@ class WorkspaceManager:
         self.resume_button = ttk.Button(actions, text="继续所选批次", command=self.resume)
         self.view_button = ttk.Button(actions, text="查看报告", command=self.view)
         self.open_button = ttk.Button(actions, text="打开目录", command=self.open_folder)
+        self.rebase_button = ttk.Button(actions, text="更新基线…", command=self.rebase)
         self.delete_button = ttk.Button(actions, text="放弃工作区…", command=self.delete)
-        for button in (self.resume_button, self.view_button, self.open_button, self.delete_button):
+        for button in (self.resume_button, self.view_button, self.open_button, self.rebase_button, self.delete_button):
             button.pack(side="left", padx=(0, app.px(6)))
         ttk.Button(actions, text="刷新列表", command=self.refresh).pack(side="right")
         self.tree.bind("<<TreeviewSelect>>", lambda event: self.select())
@@ -121,7 +122,7 @@ class WorkspaceManager:
                 item = self.tree.insert("", "end", values=(row["name"], row["state"],
                     counts.get("normalized", 0), len(report.get("errors", [])) + row.get("pending_errors", 0), row.get("server", "未绑定")))
                 self.entries[item] = row
-            self.detail.set("继续所选工作区会恢复它的服务器配置、暂存内容和操作进度。" if self.entries
+            self.detail.set("继续可恢复配置与进度；原 active 变动时选“更新基线…”，仅支持未打包批次。" if self.entries
                             else "暂无临时批次。只查看此列表不会创建 releases 目录。")
         except (OSError, ValueError) as exc:
             self.detail.set(str(exc))
@@ -134,13 +135,19 @@ class WorkspaceManager:
     def select(self):
         row = self.selected()
         ready = row is not None and row["report"] is not None and not self.app.busy
-        self.resume_button.configure(state="normal" if ready else "disabled")
+        self.resume_button.configure(state="normal" if ready and not row.get("superseded")
+                                     and not row.get('migration_pending') else "disabled")
+        self.rebase_button.configure(state="normal" if ready and row.get("can_rebase") else "disabled")
         self.view_button.configure(state="normal" if ready else "disabled")
         self.open_button.configure(state="normal" if row else "disabled")
         self.delete_button.configure(state="normal" if row and row["managed"] and not self.app.busy else "disabled")
         if row:
+            guidance = ("已迁移的原批次仅供参照，请继续新工作区。" if row.get('superseded') else
+                        "迁移中断的候选不能直接发布，请从原工作区重新更新基线。" if row.get('migration_pending') else
+                        "可继续审核或追加；原 active 已变化时用“更新基线…”，迁移后审核新工作区再执行 02。" if row.get('can_rebase') else
+                        "继续所选批次可恢复配置与进度；只有未打包且无待处理追加的 01 批次支持更新基线。")
             self.detail.set(row["error"] or "输入：" + row["report"]["input_root"] +
-                            "\n服务端：" + row.get("server", "未绑定") + "；恢复该工作区保存的配置与进度。")
+                            "\n服务端：" + row.get("server", "未绑定") + "\n" + guidance)
 
     def resume(self):
         row = self.selected()
@@ -148,6 +155,18 @@ class WorkspaceManager:
             path = Path(row["path"])
             self.close()
             self.app.resume_workspace(path)
+
+    def rebase(self):
+        row = self.selected()
+        if not row or self.app.busy or not self.app.server_ops.commit_editor():
+            return
+        if self.app.server_ops.task and not self.app.server_ops.save():
+            return
+        if getattr(self.app, 'rebase_dialog', None):
+            self.app.rebase_dialog.window.lift()
+            return
+        from .rebase_gui import RebaseDialog
+        self.app.rebase_dialog = RebaseDialog(self.app, row['path'])
 
     def view(self):
         row = self.selected()

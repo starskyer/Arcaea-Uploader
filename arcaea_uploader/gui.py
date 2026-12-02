@@ -9,19 +9,18 @@ import os
 from pathlib import Path
 from queue import Empty, Queue
 import sys
-from tempfile import TemporaryDirectory
 from threading import Thread, Event
 import subprocess
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from . import __version__
-from .planner import build_plan, resolve_config
 from .preprocess import preprocess_settings
 from .import_rules import require_version
 from .backgrounds import normalize_pairs, pair_lookup
 from .diagnostics import emit, summarize
 from .field_help import FIELD_HELP
+from .deployment import MODES, mode, uses_local, uses_remote, inspect_settings
 from .workspaces import load_workspace, workspace_settings
 from .workspace_session import entries as session_entries, load_session, remember
 from .bundle_versions import latest_record, read_history, resolve_bundle_versions, validate_version
@@ -34,6 +33,7 @@ from .settings import (
 
 # All configuration lives on one scrollable page. The type drives the picker.
 FIELDS = (
+    ("部署目标", "deployment", (("mode", "02 部署方式", "mode"),)),
     ("本次导入", "import", (("version", "本次导入 version", "text"),)),
     ("Bundle 应用版本", "bundle", (
         ("follow_app_version", "沿用当前应用版本", "check"),
@@ -45,7 +45,7 @@ FIELDS = (
         ("input_root", "待更新曲目目录", "dir"),
         ("release_root", "发布工作区", "dir"),
     )),
-    ("VPS · SSH", "ssh", (
+    ("远端服务器 · SSH（局域网 / VPS）", "ssh", (
         ("host", "服务器 IP / 主机名", "text"),
         ("port", "SSH 端口", "text"),
         ("username", "SSH 用户名", "text"),
@@ -69,24 +69,6 @@ FIELDS = (
 )
 
 
-def inspect_settings(data: dict, origin: Path, preprocessed: dict | None = None) -> dict:
-    """Bridge unsaved GUI values to the existing read-only planner."""
-    config = effective_settings(data, origin)
-    if preprocessed:
-        config["local"]["input_root"] = preprocessed["normalized_root"]
-    # The planner accepts a config file; a temporary one avoids changing user settings.
-    with TemporaryDirectory(prefix="arcaea-preflight-") as temp:
-        path = Path(temp) / "config.json"
-        path.write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
-        plan = build_plan(resolve_config(path))
-    if preprocessed:
-        plan["preprocessing_report"] = preprocessed["report_file"]
-        plan["diagnostics"] = preprocessed.get("diagnostics", []) + plan.get("diagnostics", [])
-        summarize(plan)
-        plan["valid"] = not plan["errors"]
-    return plan
-
-
 class UploaderApp:
     def __init__(self, root: tk.Tk, config_path: Path | None = None):
         self.root = root
@@ -108,10 +90,12 @@ class UploaderApp:
         self.variables: dict[tuple[str, str], tk.Variable] = {}
         self._bundle_history_cache = None
         self.app_version_entries = []
+        self.deployment_controls = []
         self.help_buttons = {}
         self.help_window = None
         self.help_text = None
         self.workspace_manager = None
+        self.rebase_dialog = None
         self.prepared_batch = None
         self.host_key_requests = []
         self.error_on_load = None
@@ -158,7 +142,7 @@ class UploaderApp:
         self.startup_poll_id = None
         if self.closed or self.busy or self.root.state() == "withdrawn":
             return
-        rows = [r for r in self.workspace_entries() if r["managed"]]
+        rows = [r for r in self.workspace_entries() if r["managed"] and not r.get('superseded') and not r.get('migration_pending')]
         if not rows:
             return
         active = load_session(self.session_path)["active"]
@@ -172,7 +156,7 @@ class UploaderApp:
             self.manage_workspaces()
 
     def choose_directory_with_pending(self, selected):
-        rows = [r for r in self.workspace_entries() if r["managed"]]
+        rows = [r for r in self.workspace_entries() if r["managed"] and not r.get('superseded') and not r.get('migration_pending')]
         if not rows:
             return True
         if self.prepared_batch:
@@ -270,6 +254,10 @@ class UploaderApp:
         header.grid(row=0, column=0, sticky="ew", pady=(0, 12))
         ttk.Label(header, text="Arcaea-Uploader", style="Title.TLabel").pack(side="left")
         ttk.Button(header, text="关于与授权", command=self.show_licenses).pack(side="right")
+        self.guide_button = ttk.Button(header, text="使用指引…",
+            command=lambda: self.show_help(("workflow", "quick_reference")))
+        self.guide_button.pack(side="right", padx=(0, 8))
+        self.help_buttons.setdefault(("workflow", "quick_reference"), []).append(self.guide_button)
         ttk.Label(header, text="桌面预览版 · " + __version__, style="Muted.TLabel").pack(side="right", padx=12, pady=9)
         self.pages = ttk.Notebook(shell)
         self.pages.grid(row=1, column=0, sticky="nsew")
@@ -277,7 +265,7 @@ class UploaderApp:
         self.config_page = ttk.Frame(self.pages, padding=(self.px(16), self.px(14)))
         self.pages.add(self.home_page, text="更新")
         self.pages.add(self.config_page, text="配置")
-        self.status = tk.StringVar(value="01 准备 → 审核保存 songlist → 02 上传 → 03 确认提交；API 操作按需选择。")
+        self.status = tk.StringVar(value="01 准备 → 审核保存 songlist → 02 部署 → 03 确认提交；部署方式在配置页选择。")
         self._home()
         self._config()
         footer = ttk.Frame(shell)
@@ -332,17 +320,26 @@ class UploaderApp:
         stages.columnconfigure((0, 1, 2), weight=1, uniform="stages")
         self.stage_buttons = []
         for column, title, detail, button in (
-            (0, "01  准备与审核", "自动预处理、检查并准备资源，打开 songlist 审核。", "准备并审核"),
-            (1, "02  打包与上传", "打包并同步本地、VPS；完成文件核验。", "打包并上传"),
-            (2, "03  服务端与提交", "按需刷新、补购买和定数；验收提交后清理工作区。", "服务端与提交"),
+            (0, "01  准备与审核", "准备工作区并审核；未打包时可继续追加，保留人工修改。", "准备并审核"),
+            (1, "02  打包与部署", "按配置部署本机、远端或两者；核验与传输进度见日志。", "打包并部署"),
+            (2, "03  服务端与提交", "部署前可预览定数与购买项；就位后执行，验收后提交。", "服务端与提交"),
         ):
             card = ttk.Frame(stages, style="Card.TFrame", padding=self.px(12))
             card.grid(row=0, column=column, sticky="nsew", padx=(0, 5) if column == 0 else (5, 0))
             ttk.Label(card, text=title, style="CardTitle.TLabel").pack(anchor="w")
-            description = ttk.Label(card, text=detail, style="CardMuted.TLabel", wraplength=self.px(340))
+            # Wrapping must not change the requested column width: at fractional
+            # DPI the uniform grid can otherwise move a pixel back and forth
+            # between cards forever, starving native modal dialogs of events.
+            description = ttk.Label(card, text=detail, style="CardMuted.TLabel", width=1,
+                                    wraplength=self.px(340))
             description.pack(fill="x", pady=(4, 9))
-            card.bind("<Configure>", lambda event, label=description: label.configure(
-                wraplength=max(self.px(40), event.width - self.px(24))))
+            if column == 1:
+                self.deployment_description = description
+            def fit_description(event, label=description):
+                width = max(self.px(40), event.width - self.px(24))
+                if int(label.cget("wraplength")) != width:
+                    label.configure(wraplength=width)
+            card.bind("<Configure>", fit_description)
             row = ttk.Frame(card, style="Card.TFrame")
             row.pack(side="bottom", fill="x")
             action = ttk.Button(row, text=button, command=(self.start_prepare if column == 0 else
@@ -373,7 +370,13 @@ class UploaderApp:
         detail_frame = ttk.Frame(self.results)
         self.results.add(detail_frame, text="信息日志")
         self.log_summary = tk.StringVar(value="INFO 0 · WARNING 0 · ERROR 0")
-        ttk.Label(detail_frame, textvariable=self.log_summary, style="Muted.TLabel").pack(anchor="w", padx=10, pady=4)
+        log_header = ttk.Frame(detail_frame)
+        log_header.pack(fill="x", padx=10, pady=4)
+        ttk.Label(log_header, textvariable=self.log_summary, style="Muted.TLabel").pack(side="left")
+        log_help = ttk.Button(log_header, text="上传与核验说明…",
+            command=lambda: self.show_help(("workflow", "ssh_verification")))
+        log_help.pack(side="right")
+        self.help_buttons.setdefault(("workflow", "ssh_verification"), []).append(log_help)
         self.details = tk.Text(detail_frame, wrap="word", relief="flat", padx=12, pady=9,
                                background="#ffffff", foreground="#334155", font=("Microsoft YaHei UI", 10), state="disabled")
         scroll = ttk.Scrollbar(detail_frame, orient="vertical", command=self.details.yview)
@@ -388,9 +391,11 @@ class UploaderApp:
         self.results.bind("<<NotebookTabChanged>>", self._layout_update_controls)
         self.home_page.bind("<Configure>", self._layout_update_controls)
         self._set_details("检查结果", [
-            "可直接执行 01，内部自动预处理、检查并准备资源；预处理和检查按钮是辅助入口。",
-            "审核保存工作区 songlist 后执行 02；新增曲包和解锁条件须手动补充 packlist / unlocks。",
-            "03 可选执行：刷新资源、购买项、人工定数和成绩评分；也支持已手动上传的批次。",
+            "右上角“使用指引…”可查看日常更新速查。01 已包含预处理和检查，无需先点辅助按钮。",
+            "审核请编辑工作区 prepared/active；原 active 另有改动时，从工作区管理的“更新基线…”迁移未打包批次。",
+            "03 定数留空保留已有值，新记录暂用 -1；购买项只补缺，已有价格与关联保留。",
+            "02 日志区分核验、上传与就位，可查看进度、速度及预计剩余时间；详细说明见本页右上按钮。",
+            "新增曲包和解锁条件仍须补充 packlist / unlocks；02/03 完成后验收，再“提交并清理…”。",
         ])
 
     def _layout_update_controls(self, event=None):
@@ -453,17 +458,35 @@ class UploaderApp:
                     continue
                 ttk.Label(label_row, text=label).pack(side="left")
                 self._help_button(label_row, section, key).pack(side="left", padx=(4, 0))
-                entry = ttk.Entry(self.form, textvariable=variable)
+                if kind == "mode":
+                    self.deployment_display = tk.StringVar()
+                    entry = ttk.Combobox(self.form, textvariable=self.deployment_display,
+                                         values=tuple(MODES.values()), state="readonly")
+                    entry.bind("<<ComboboxSelected>>", lambda event: self.variables[("deployment", "mode")].set(
+                        next(k for k, v in MODES.items() if v == self.deployment_display.get())))
+                else:
+                    entry = ttk.Entry(self.form, textvariable=variable)
                 entry.grid(row=row, column=1, sticky="ew", pady=4)
+                group = "local" if section == "local" and key in {"server_project_root", "database_relative_path"} else "ssh" if section == "ssh" else None
+                if group:
+                    self.deployment_controls.append((entry, group))
                 if kind == "app_version":
                     self.app_version_entries.append(entry)
-                elif kind != "text":
-                    ttk.Button(self.form, text="浏览…", command=lambda s=section, k=key, t=kind: self._browse(s, k, t)).grid(row=row, column=2, padx=(8, 0), pady=4)
+                elif kind not in {"text", "mode"}:
+                    browse = ttk.Button(self.form, text="浏览…", command=lambda s=section, k=key, t=kind: self._browse(s, k, t))
+                    browse.grid(row=row, column=2, padx=(8, 0), pady=4)
+                    if group:
+                        self.deployment_controls.append((browse, group))
                 row += 1
+                if kind == "mode":
+                    self.deployment_hint = tk.StringVar()
+                    ttk.Label(self.form, textvariable=self.deployment_hint, style="Muted.TLabel",
+                              wraplength=self.px(550)).grid(row=row, column=1, columnspan=2, sticky="w", pady=(0, 5))
+                    row += 1
                 if kind == "app_version":
                     ttk.Label(self.form, textvariable=self.bundle_preview, style="Muted.TLabel", wraplength=self.px(550)).grid(row=row, column=1, columnspan=2, sticky="w", pady=(0, 5))
                     row += 1
-        ttk.Label(self.form, text="Bundler 和图片 / 预览处理已内置。网络配置当前仅保存，预处理和检查无需 API Token。",
+        ttk.Label(self.form, text="active 与工作区在运行 uploader 的 PC 上。03 的 API 地址应指向实际运行游戏服务的实例。",
                   style="Muted.TLabel", wraplength=self.px(730)).grid(row=row, column=0, columnspan=3, sticky="w", pady=(10, 12))
         self.root.bind_all("<MouseWheel>", self._wheel, add="+")
         actions = ttk.Frame(self.config_page)
@@ -494,7 +517,7 @@ class UploaderApp:
             self.help_window.destroy()
         previous_focus = self.root.focus_get()
         window = self.help_window = tk.Toplevel(self.root)
-        window.title(content.title + " · 填写说明")
+        window.title(content.title + (" · 使用说明" if topic[0] == "workflow" else " · 填写说明"))
         window.transient(self.root)
         width = min(self.px(640), self.root.winfo_screenwidth() - self.px(40))
         height = min(self.px(470), self.root.winfo_screenheight() - self.px(80))
@@ -549,13 +572,32 @@ class UploaderApp:
             if not variable.trace_info():
                 variable.trace_add("write", self._edited)
         self._refresh_bundle_preview()
+        self._refresh_deployment_controls()
 
     def _edited(self, *_):
         self.config_label.set(str(self.config_path) + "  · 未保存")
         self._refresh_bundle_preview()
+        self._refresh_deployment_controls()
         if self.result is not None:
             self.export_button.configure(state="disabled")
             self.summary.set("配置已变更 · 请重新检查资源")
+
+    def _refresh_deployment_controls(self):
+        selected = self.variables[("deployment", "mode")].get() or "both"
+        self.deployment_display.set(MODES.get(selected, selected))
+        for widget, group in self.deployment_controls:
+            enabled = selected != "remote" if group == "local" else selected != "local"
+            widget.configure(state="normal" if enabled else "disabled")
+        self.deployment_hint.set({
+            "local": "安装到本机 arcaea-server；02 不连接 SSH。03 可使用本机 API 地址。",
+            "remote": "无需本地 server 备份；01 按本批曲目读取远端基线，02 通过 SSH 部署。",
+            "both": "先安装并核验本地 server 副本，再通过 SSH 部署远端；兼容原有流程。",
+        }.get(selected, "请选择有效部署方式。"))
+        self.deployment_description.configure(text={
+            'local': '仅本机部署；打包并核验本地就位，完成后进入 03。',
+            'remote': '仅远端部署；通过 SSH 传输，进度见信息日志。',
+            'both': '本地加远端；先核验本地副本，再通过 SSH 部署。',
+        }.get(selected, '请在配置页选择部署方式。'))
 
     def _refresh_bundle_preview(self):
         follow = self.follow_app_version_var.get()
@@ -727,11 +769,16 @@ class UploaderApp:
             from .publishing import load_preparation
             from .ssh_upload import remote_database
             record = load_preparation(values["local"]["release_root"], self.prepared_batch)
-            remote = remote_database(values)
+            destinations = []
+            if uses_local(values):
+                from .publishing import _database
+                destinations.append("本机：" + str(_database(values)))
+            if uses_remote(values):
+                destinations.append("SSH：" + values["ssh"]["host"] + ":" + remote_database(values))
             songlist = Path(self.prepared_batch) / "prepared/active/songs/songlist"
             text = ("确认已审核并保存以下 songlist：\n" + str(songlist) +
                     "\n\n请同时确认新增曲包 / 解锁条件已手动写入 packlist、unlocks 并保存。" +
-                    "\n\n将安装至本地服务端，再通过 SSH 上传至：\n" + values["ssh"]["host"] + ":" + remote +
+                    "\n\n部署方式：" + MODES[mode(values)] + "\n" + "\n".join(destinations) +
                     "\n\n02 完成后保留工作区；刷新、购买和定数 API 在 03 按需执行，最后确认提交。")
             if record.get("build"):
                 text += "\n\n继续已有构建 " + record["build"]["version"] + "，不会生成新版本。"
@@ -822,12 +869,14 @@ class UploaderApp:
                 from .publishing import prepare_update, publish_update
                 callback = lambda entry: self.queue.put(("log", entry))
                 if kind == "prepare":
-                    result = prepare_update(values, origin, resume_from=resume_from, on_diagnostic=callback)
+                    result = prepare_update(values, origin, resume_from=resume_from, on_diagnostic=callback,
+                                            on_host_key=self._confirm_host_key)
                 else:
                     result = publish_update(values, origin, resume_from, on_diagnostic=callback,
                                             on_host_key=self._confirm_host_key)
             else:
-                result = inspect_settings(values, origin, previous)
+                result = inspect_settings(values, origin, previous, on_host_key=self._confirm_host_key,
+                                          on_diagnostic=lambda entry: self.queue.put(("log", entry)))
                 for entry in result.get("diagnostics", []):
                     self.queue.put(("log", entry))
             self.queue.put((True, result))
@@ -889,7 +938,7 @@ class UploaderApp:
             self.server_ops.context_signature = None
             self.server_ops.context_expired = False
             self.server_ops.render()
-            self.summary.set("02 已上传 · bundle " + value["version"] + " · 工作区尚未提交")
+            self.summary.set("02 已部署 · bundle " + value["version"] + " · 工作区尚未提交")
             self.status.set("工作区完整保留。请完成 03，确认结果后提交并清理。")
             self.export_button.configure(state="normal")
         else:
@@ -1211,6 +1260,8 @@ class UploaderApp:
         self.closed = True
         if self.workspace_manager:
             self.workspace_manager.close()
+        if self.rebase_dialog and not self.rebase_dialog.loading:
+            self.rebase_dialog.close()
         for request in self.host_key_requests:
             request["event"].set()
         self.server_ops.close()

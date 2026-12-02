@@ -67,6 +67,31 @@ class PreprocessTests(unittest.TestCase):
     def snapshot(self):
         return {str(p.relative_to(self.incoming)): p.read_bytes() for p in self.incoming.rglob("*") if p.is_file()}
 
+    def test_prefixed_difficulty_art_is_not_misclassified_as_background(self):
+        folder = self.package()
+        Image.new("RGB", (140, 140), "blue").save(folder / "1080_3.png")
+        before = self.snapshot()
+        report = preprocess_collection(self.incoming, self.output)
+        self.assertTrue(report["valid"], report["errors"])
+        output = Path(report["normalized_root"]) / "example"
+        self.assertTrue((output / "3.jpg").is_file())
+        self.assertTrue((output / "3_256.jpg").is_file())
+        self.assertFalse(any(a["kind"] == "background" for a in report["packages"][0]["actions"]))
+        self.assertEqual(self.snapshot(), before)
+
+    def test_legacy_artifact_cache_cannot_bypass_new_jacket_size_rules(self):
+        from arcaea_uploader.planner import digest
+
+        folder = self.package()
+        cached = self.root / "old-cache.jpg"
+        Image.new("RGB", (140, 140), "blue").save(cached)
+        report = preprocess_collection(self.incoming, self.output, artifact_cache=[{
+            "kind": "image", "source_sha256": digest(folder / "base.jpg"), "target": "base.jpg",
+            "output": str(cached), "sha256": digest(cached)}])
+        self.assertTrue(report["valid"], report["errors"])
+        with Image.open(Path(report["normalized_root"]) / "example/base.jpg") as im:
+            self.assertEqual(im.size, (768, 768))
+
     def test_nested_alias_id_normalization_arcade_exclusion_and_source_preservation(self):
         folder = self.package("原始曲名/inner_name", name="slst.txt")
         arcade = folder / "Arcade"

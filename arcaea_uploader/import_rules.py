@@ -50,6 +50,24 @@ def actual_chart_classes(*folders):
     return result
 
 
+def enforce_remote_layout(document, assets_root, log):
+    """A dl_<id> resource directory always requires remote_dl, including old songs."""
+    from .metadata import order_song_fields
+
+    changed = False
+    for row in document.get("songs", []):
+        sid = row.get("id")
+        if not portable_id(sid) or not (Path(assets_root) / "songs" / ("dl_" + sid)).is_dir():
+            continue
+        if row.get("remote_dl") is not True:
+            old = row.get("remote_dl")
+            row["remote_dl"] = True
+            order_song_fields(row)
+            changed = True
+            log("info", "metadata.remote_layout", f"{sid}: 资源位于 dl_{sid}，remote_dl 从 {old!r} 统一为 true。")
+    return changed
+
+
 def normalize_import_row(row, version, actual, log):
     """Only imported songs are affected; idx remains the merge's responsibility."""
     version = require_version(version)

@@ -1,4 +1,7 @@
 {
+  "deployment": {
+    "mode": "both"
+  },
   "import": {
     "version": "7.2.0",
     "background_pairs": {

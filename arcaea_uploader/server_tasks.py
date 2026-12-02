@@ -339,12 +339,12 @@ def read_reviewed(task, source):
 
 
 def confirm_uploaded(task, receipt=None):
+    from .deployment import receipt_complete
     _editable(task)
     if not task.get("source"):
         raise PlanError("请先载入已经审核并用于上传的最终 songlist。")
     if receipt is not None:
-        if (receipt.get("batch_id") != task["id"] or receipt.get("local_verified") is not True
-                or receipt.get("remote_verified") is not True
+        if (receipt.get("batch_id") != task["id"] or not receipt_complete(receipt)
                 or receipt.get("songlist_sha256") != task["source"]["sha256"]):
             raise PlanError("02 上传凭据与 03 审核表不匹配。")
     task["publication"] = {"kind": "verified" if receipt else "manual_confirmed",

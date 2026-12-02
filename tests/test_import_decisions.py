@@ -185,7 +185,7 @@ class ImportDecisionsTests(unittest.TestCase):
         report = self.process()
         self.assertTrue(report["valid"], report["errors"])
         output = Path(report["normalized_root"]) / "example"
-        for name, size in (("base.jpg", (640, 500)), ("base_256.jpg", (384, 384))):
+        for name, size in (("base.jpg", (768, 768)), ("base_256.jpg", (384, 384))):
             with Image.open(output / name) as image:
                 self.assertEqual((image.format, image.size, image.mode), ("JPEG", size, "RGB"))
                 self.assertEqual(image.getpixel((0, 0)), (255, 255, 255))

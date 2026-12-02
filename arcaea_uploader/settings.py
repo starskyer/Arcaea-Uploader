@@ -32,6 +32,7 @@ def default_config_path() -> Path:
 
 def default_settings() -> dict:
     return {
+        "deployment": {"mode": "both"},
         "import": {"version": "", "background_pairs": {}, "background_pairs_initialized": False,
                    "background_pair_conflicts": {}},
         "bundle": {"follow_app_version": True, "app_version": ""},
@@ -105,6 +106,8 @@ def normalize_settings(data: dict, origin: Path) -> dict:
     if ffmpeg and (Path(ffmpeg).is_absolute() or "/" in ffmpeg or "\\" in ffmpeg):
         path = Path(ffmpeg).expanduser()
         result["local"]["ffmpeg_path"] = str((origin / path).resolve() if not path.is_absolute() else path.resolve())
+    from .deployment import mode
+    mode(result)
     return result
 
 
@@ -123,7 +126,9 @@ def effective_settings(data: dict, origin: Path) -> dict:
         policy["background_pairs"] = merge_pairs(learned, policy["background_pairs"])
         policy["background_pair_conflicts"] = {**policy["background_pair_conflicts"], **conflicts}
         policy["background_pairs_initialized"] = True
-    if not local["placeholder_aff"] and local["server_project_root"]:
+    if not local["placeholder_aff"] and result["deployment"]["mode"] == "remote":
+        local["placeholder_aff"] = str(Path(__file__).with_name("empty.aff"))
+    elif not local["placeholder_aff"] and local["server_project_root"]:
         local["placeholder_aff"] = str(Path(local["server_project_root"])
                                        / local["database_relative_path"] / "songs" / "sayonarahatsukoi" / "0.aff")
     return result
